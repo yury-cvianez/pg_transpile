@@ -5,17 +5,26 @@ Este contexto transforma objetos SQL Server em objetos PostgreSQL, buscando pres
 ## Linguagem
 
 **Transpilador**:
-Ferramenta que lê definições de objetos do SQL Server e as converte em definições equivalentes para PostgreSQL.
-_Evitar_: conversor, quando usado para sugerir uma transformação sem compromisso com o comportamento.
+Ferramenta que traduz definições de objetos do SQL Server para PostgreSQL, preservando o comportamento observável quando a conversão é suportada.
+_Evitar_: migrador de dados; o objeto de trabalho aqui é a definição SQL.
+
+**Procedure**:
+Operação SQL armazenada que pode produzir resultados, valores de saída e efeitos sobre dados.
+
+**View**:
+Consulta nomeada cujo resultado observável é um conjunto de colunas e linhas.
+
+**Function**:
+Operação SQL nomeada que retorna um valor escalar ou tabular; seu contrato inclui o resultado e os efeitos observáveis.
 
 **Objeto de origem**:
-Uma procedure, view ou function lida do banco e schema de origem no SQL Server.
+Uma **Procedure**, **View** ou **Function** selecionada no banco e schema de origem do SQL Server.
 
 **Objeto de destino**:
-Uma procedure, view ou function correspondente, criada no banco e schema de destino no PostgreSQL.
+A definição PostgreSQL correspondente a um **Objeto de origem**.
 
 **Dependência**:
-Um objeto referenciado por outro objeto convertido e cuja existência ou criação é necessária para que o objeto convertido funcione.
+Um objeto referenciado por outro objeto e necessário para criar ou executar corretamente o objeto que o referencia.
 
 **Equivalência comportamental**:
-Condição em que o objeto de destino preserva os resultados e efeitos observáveis do objeto de origem.
+Condição em que o **Objeto de destino** preserva os resultados e efeitos observáveis do **Objeto de origem**.
