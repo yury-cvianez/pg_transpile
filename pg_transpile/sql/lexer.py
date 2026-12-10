@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from enum import Enum
 
-from keywords import KEYWORD_VOCABULARY
+from ..keywords import KEYWORD_VOCABULARY
 
 from .errors import TranspileError
 
