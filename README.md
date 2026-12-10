@@ -40,6 +40,21 @@ python -m pg_transpile --credentials /path/to/credentials.json
 
 The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. For each non-empty list, enter object numbers separated by commas, `todos` to select all, or press Enter to select none. This initial flow only connects and records the selection; it does not convert or create database objects yet.
 
+## Transpile supported definitions
+
+The initial SQL parser and converter can be called without database connections:
+
+```python
+from pg_transpile import transpile_sql
+
+postgres_sql = transpile_sql(
+    "CREATE FUNCTION dbo.AddOne(@value INT) "
+    "RETURNS INT AS BEGIN RETURN @value + 1; END"
+)
+```
+
+This first grammar supports scalar Functions with a single `RETURN` expression, Views with a basic `SELECT` list and optional single `FROM` and `WHERE`, and empty Procedures. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
+
 Run the automated tests with:
 
 ```sh
