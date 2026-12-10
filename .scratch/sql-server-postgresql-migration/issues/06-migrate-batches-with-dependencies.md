@@ -1,8 +1,8 @@
-# 05: Migrar lotes respeitando dependências
+# 06: Migrar lotes respeitando dependências
 
 **What to build:** O usuário migra uma seleção mista de Functions, Views e Procedures; o transpilador cria primeiro as dependências resolvidas, sinaliza as pendentes e continua com objetos independentes.
 
-**Blocked by:** 03: Migrar Views selecionadas; 04: Migrar Procedures selecionadas.
+**Blocked by:** 03: Migrar Functions selecionadas; 04: Migrar Views selecionadas; 05: Migrar Procedures selecionadas.
 
 **Status:** ready-for-agent
 

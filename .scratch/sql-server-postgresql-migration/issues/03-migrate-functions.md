@@ -1,8 +1,8 @@
-# 02: Migrar Functions selecionadas
+# 03: Migrar Functions selecionadas
 
 **What to build:** O usuário converte e cria no PostgreSQL as Functions selecionadas, preservando a grafia do nome e a equivalência comportamental quando suportadas.
 
-**Blocked by:** 01: Conectar aos bancos e selecionar objetos.
+**Blocked by:** 01: Conectar aos bancos e selecionar objetos; 02: Criar o núcleo de análise e conversão SQL.
 
 **Status:** ready-for-agent
 

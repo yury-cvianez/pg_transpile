@@ -1,8 +1,8 @@
-# 04: Migrar Procedures selecionadas
+# 05: Migrar Procedures selecionadas
 
 **What to build:** O usuário converte e cria no PostgreSQL as Procedures selecionadas, preservando resultados e efeitos observáveis quando suportadas.
 
-**Blocked by:** 02: Migrar Functions selecionadas.
+**Blocked by:** 01: Conectar aos bancos e selecionar objetos; 02: Criar o núcleo de análise e conversão SQL.
 
 **Status:** ready-for-agent
 

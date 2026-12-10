@@ -1,0 +1,124 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Protótipo do parser SQL Server</title>
+  <style>
+    :root { color-scheme: light; font: 16px/1.5 system-ui, sans-serif; color: #17212b; background: #f4f6f8; }
+    body { max-width: 1100px; margin: 0 auto; padding: 32px 20px 64px; }
+    h1, h2 { line-height: 1.2; }
+    h1 { margin-bottom: 8px; }
+    .intro, .panel { background: white; border: 1px solid #d9e0e7; border-radius: 10px; padding: 18px; margin: 18px 0; }
+    .intro { border-left: 4px solid #176b87; }
+    .variants { display: flex; flex-wrap: wrap; gap: 8px; margin: 16px 0; }
+    button { border: 1px solid #aab7c4; border-radius: 6px; background: white; padding: 8px 12px; color: inherit; cursor: pointer; }
+    button[aria-pressed="true"] { border-color: #176b87; background: #e7f4f8; color: #0b526a; }
+    .run { background: #176b87; color: white; border-color: #176b87; }
+    textarea { box-sizing: border-box; width: 100%; min-height: 170px; padding: 12px; border: 1px solid #aab7c4; border-radius: 6px; font: 14px/1.5 ui-monospace, monospace; }
+    .outputs { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    pre { overflow: auto; min-height: 190px; padding: 12px; border-radius: 6px; background: #f4f6f8; font: 13px/1.5 ui-monospace, monospace; }
+    .note { color: #536270; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <h1>Parser inicial para objetos T-SQL</h1>
+  <p class="intro"><strong>Pergunta do protótipo:</strong> uma AST compartilhada consegue reconhecer a estrutura externa de Function, View e Procedure e manter o corpo como tokens, antes de implementar a gramática interna de cada corpo?</p>
+  <p>Escolha um exemplo ou edite o SQL. O lexer separa palavras-chave, identificadores, literais e símbolos; o parser monta uma definição de objeto e conserva o corpo sem convertê-lo.</p>
+  <div class="variants" aria-label="Exemplos">
+    <button data-kind="Function" aria-pressed="true">Function</button>
+    <button data-kind="View" aria-pressed="false">View</button>
+    <button data-kind="Procedure" aria-pressed="false">Procedure</button>
+  </div>
+  <section class="panel">
+    <label for="sql"><strong>Definição T-SQL</strong></label>
+    <textarea id="sql" spellcheck="false"></textarea>
+    <p><button class="run" id="parse">Analisar</button></p>
+  </section>
+  <div class="outputs">
+    <section class="panel"><h2>Tokens</h2><pre id="tokens"></pre></section>
+    <section class="panel"><h2>AST</h2><pre id="ast"></pre></section>
+  </div>
+  <p class="note">Limite deliberado: não valida nem traduz expressões, tipos ou comandos no corpo. Os exemplos usam uma forma mínima de CREATE e não representam a gramática completa do SQL Server.</p>
+<script>
+// Núcleo descartável do protótipo: funções puras sem acesso ao DOM.
+const KEYWORDS = new Set(`CREATE OR ALTER FUNCTION RETURNS AS RETURN VIEW PROCEDURE BEGIN END SELECT FROM WHERE INT`.split(" "));
+const EXAMPLES = {
+  Function: `CREATE OR ALTER FUNCTION dbo.Total(@valor INT)\nRETURNS INT\nAS\nBEGIN\n  RETURN @valor + 1;\nEND`,
+  View: `CREATE OR ALTER VIEW dbo.Ativos\nAS\nSELECT id, nome FROM dbo.Cliente WHERE ativo = 1;`,
+  Procedure: `CREATE OR ALTER PROCEDURE dbo.BuscarCliente @id INT\nAS\nBEGIN\n  SELECT id, nome FROM dbo.Cliente WHERE id = @id;\nEND`
+};
+
+function lex(source) {
+  const tokens = [];
+  const pattern = /\s+|--[^\r\n]*|'(?:''|[^'])*'|\[[^\]]+\]|"(?:""|[^"])*"|@[\w$#]+|(?:\d+\.\d+|\d+)|[\p{L}_][\p{L}\p{N}_$#]*|<=|>=|<>|!=|:=|./guy;
+  while (pattern.lastIndex < source.length) {
+    const start = pattern.lastIndex;
+    const match = pattern.exec(source);
+    const text = match[0];
+    if (/^\s+$/.test(text) || /^--/.test(text)) continue;
+    let type = "Symbol";
+    if (/^'(?:''|[^'])*'$/.test(text)) type = "String";
+    else if (/^\d/.test(text)) type = "Number";
+    else if (/^@[\w$#]+$/.test(text)) type = "Variable";
+    else if (/^[\["].*[\]"]$/.test(text)) type = "DelimitedIdentifier";
+    else if (/^[\p{L}_]/u.test(text)) type = KEYWORDS.has(text.toUpperCase()) ? "Keyword" : "Identifier";
+    tokens.push({ type, text, start, end: pattern.lastIndex });
+  }
+  return tokens;
+}
+
+function parse(source) {
+  const tokens = lex(source);
+  const word = (token) => token?.text.toUpperCase();
+  let i = 0;
+  const take = () => tokens[i++];
+  const expect = (value) => {
+    const token = take();
+    if (!token || word(token) !== value) throw new Error(`Esperado ${value} na posição ${token?.start ?? source.length}.`);
+    return token;
+  };
+  expect("CREATE");
+  let alter = false;
+  if (word(tokens[i]) === "OR") { take(); expect("ALTER"); alter = true; }
+  const kindToken = take();
+  const kind = word(kindToken);
+  if (!["FUNCTION", "VIEW", "PROCEDURE"].includes(kind)) throw new Error(`Tipo de objeto não suportado na posição ${kindToken?.start ?? source.length}.`);
+  const name = [];
+  while (i < tokens.length && word(tokens[i]) !== "AS") name.push(take());
+  if (!name.length) throw new Error("Esperado nome do objeto.");
+  expect("AS");
+  const bodyStart = tokens[i]?.start ?? source.length;
+  const body = tokens.slice(i);
+  return {
+    node: {
+      type: "ObjectDefinition", kind: kind[0] + kind.slice(1).toLowerCase(),
+      alter, name: name.map(token => token.text).join(""),
+      body: { type: "UnparsedBody", source: source.slice(bodyStart).trim(), tokens: body }
+    },
+    tokens
+  };
+}
+
+const sql = document.querySelector("#sql");
+function render() {
+  try {
+    const result = parse(sql.value);
+    document.querySelector("#tokens").textContent = JSON.stringify(result.tokens, null, 2);
+    document.querySelector("#ast").textContent = JSON.stringify(result.node, null, 2);
+  } catch (error) {
+    document.querySelector("#tokens").textContent = JSON.stringify(lex(sql.value), null, 2);
+    document.querySelector("#ast").textContent = `Erro de análise: ${error.message}`;
+  }
+}
+document.querySelectorAll("[data-kind]").forEach(button => button.addEventListener("click", () => {
+  document.querySelectorAll("[data-kind]").forEach(item => item.setAttribute("aria-pressed", String(item === button)));
+  sql.value = EXAMPLES[button.dataset.kind];
+  render();
+}));
+document.querySelector("#parse").addEventListener("click", render);
+sql.value = EXAMPLES.Function;
+render();
+</script>
+</body>
+</html>
