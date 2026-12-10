@@ -150,9 +150,11 @@ def _connect_sql_server(credentials: SourceCredentials):
             database=credentials.database,
             uid=credentials.user,
             pwd=credentials.password,
+            encrypt="yes",
+            trust_server_certificate="yes",
         )
-    except Exception:
-        raise MigrationError("Não foi possível conectar ao SQL Server de origem.") from None
+    except Exception as e:
+        raise MigrationError(f"Não foi possível conectar ao SQL Server de origem. {e}") from None
 
 
 def _connect_postgres(credentials: TargetCredentials):
@@ -170,5 +172,5 @@ def _connect_postgres(credentials: TargetCredentials):
             user=credentials.user,
             password=credentials.password,
         )
-    except Exception:
-        raise MigrationError("Não foi possível conectar ao PostgreSQL de destino.") from None
+    except Exception as e:
+        raise MigrationError(f"Não foi possível conectar ao PostgreSQL de destino. {e}") from None
