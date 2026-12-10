@@ -183,9 +183,9 @@ class Parser:
             parts = [self._parse_identifier_part().text]
             while self._match("."):
                 if self._match("*"):
-                    return ast.Wildcard(ast.Identifier(tuple(parts)))
+                    return ast.Wildcard(ast.Identifier(tuple(parts), token.start))
                 parts.append(self._parse_identifier_part().text)
-            name = ast.Identifier(tuple(parts))
+            name = ast.Identifier(tuple(parts), token.start)
             if self._match("("):
                 arguments = []
                 if not self._match(")"):
@@ -194,7 +194,7 @@ class Parser:
                         if self._match(")"):
                             break
                         self._expect(",")
-                return ast.FunctionCall(name, tuple(arguments))
+                return ast.FunctionCall(name, tuple(arguments), token.start)
             return name
         self._fail("Expressão não suportada", token)
 
@@ -203,7 +203,7 @@ class Parser:
         parts = [first.text]
         while self._match("."):
             parts.append(self._parse_identifier_part().text)
-        return ast.Identifier(tuple(parts))
+        return ast.Identifier(tuple(parts), first.start)
 
     def _parse_identifier_part(self) -> Token:
         token = self._current()

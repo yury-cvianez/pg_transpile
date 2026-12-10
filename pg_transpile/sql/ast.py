@@ -45,6 +45,7 @@ class Literal:
 @dataclass(frozen=True)
 class Identifier:
     parts: tuple[str, ...]
+    position: int = 0
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,7 @@ class BinaryExpression:
 class FunctionCall:
     name: Identifier
     arguments: tuple[Expression, ...]
+    position: int = 0
 
 
 @dataclass(frozen=True)

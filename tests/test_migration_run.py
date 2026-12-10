@@ -18,6 +18,12 @@ class FakeSource:
         self.validation_error = validation_error
         self.validated = False
         self.listed_kinds = []
+        self.read_names = []
+        self.definitions = {
+            name: f"CREATE FUNCTION dbo.{name}() RETURNS INT AS BEGIN RETURN 1; END"
+            for names in self.objects.values()
+            for name in names
+        }
 
     def validate(self):
         self.validated = True
@@ -28,16 +34,27 @@ class FakeSource:
         self.listed_kinds.append(kind)
         return self.objects.get(kind, ())
 
+    def get_function_definition(self, name):
+        self.read_names.append(name)
+        return self.definitions.get(name)
+
 
 class FakeTarget:
     def __init__(self, validation_error=None):
         self.validation_error = validation_error
         self.validated = False
+        self.created_functions = []
 
     def validate(self):
         self.validated = True
         if self.validation_error:
             raise self.validation_error
+
+    def function_exists(self, _name):
+        return False
+
+    def create_function(self, sql):
+        self.created_functions.append(sql)
 
 
 class FakeConnector:
@@ -131,7 +148,7 @@ class MigrationRunTests(unittest.TestCase):
             ],
         )
         self.assertEqual(
-            result,
+            result.selection,
             MigrationSelection(
                 functions=("calculate_total",),
                 views=("active_orders",),
@@ -183,9 +200,9 @@ class MigrationRunTests(unittest.TestCase):
 
         result = MigrationRun(self.credentials_path, connector, selector).execute()
 
-        self.assertEqual(result.functions, ("calculate_total", "format_code"))
-        self.assertEqual(result.views, ("archived_orders",))
-        self.assertEqual(result.procedures, ())
+        self.assertEqual(result.selection.functions, ("calculate_total", "format_code"))
+        self.assertEqual(result.selection.views, ("archived_orders",))
+        self.assertEqual(result.selection.procedures, ())
         self.assertLess(output.getvalue().index("Functions disponíveis"), output.getvalue().index("Views disponíveis"))
         self.assertLess(output.getvalue().index("Views disponíveis"), output.getvalue().index("Procedures disponíveis"))
 
@@ -237,6 +254,7 @@ class MigrationRunTests(unittest.TestCase):
         self.assertIn("Functions: calculate_total", output.getvalue())
         self.assertIn("Views: nenhum", output.getvalue())
         self.assertIn("Procedures: nenhum", output.getvalue())
+        self.assertIn("calculate_total: criada.", output.getvalue())
         self.assertEqual(error_output.getvalue(), "")
 
 

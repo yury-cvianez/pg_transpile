@@ -97,6 +97,14 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
         with self.assertRaisesRegex(TranspileError, "OR ALTER"):
             transpile_sql("CREATE OR ALTER VIEW dbo.v AS SELECT 1;")
 
+    def test_rejects_database_qualified_function_reference_with_position(self):
+        source = "CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN RETURN source_db.dbo.other(); END"
+
+        with self.assertRaisesRegex(TranspileError, "Referência qualificada por banco de dados") as caught:
+            transpile_sql(source, source_schema="dbo", target_schema="app")
+
+        self.assertIn("source_db.dbo.other", str(caught.exception))
+
     def test_rejects_unterminated_string_with_source_position(self):
         with self.assertRaisesRegex(TranspileError, "posição 28"):
             transpile_sql("CREATE VIEW dbo.v AS SELECT 'unterminated")

@@ -38,7 +38,7 @@ Run the interactive connection and selection flow:
 python -m pg_transpile --credentials /path/to/credentials.json
 ```
 
-The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. For each non-empty list, enter object numbers separated by commas, `todos` to select all, or press Enter to select none. This initial flow only connects and records the selection; it does not convert or create database objects yet.
+The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. For each non-empty list, enter object numbers separated by commas, `todos` to select all, or press Enter to select none. Selected Functions are read, converted, and created in the configured PostgreSQL schema. Existing Functions are skipped; conversion or creation failures are reported per Function and do not stop subsequent Functions. Views and Procedures are currently only selected, pending their migration tickets.
 
 ## Transpile supported definitions
 

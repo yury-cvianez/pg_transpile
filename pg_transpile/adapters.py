@@ -67,6 +67,29 @@ class SqlServerCatalog:
         finally:
             cursor.close()
 
+    def get_function_definition(self, name: str) -> str | None:
+        placeholders = ", ".join("?" for _ in self._FUNCTION_TYPES)
+        query = (
+            "SELECT module.definition "
+            "FROM sys.sql_modules AS module "
+            "JOIN sys.objects AS obj ON obj.object_id = module.object_id "
+            "JOIN sys.schemas AS source_schema ON source_schema.schema_id = obj.schema_id "
+            "WHERE source_schema.name = ? AND obj.name = ? "
+            f"AND obj.type IN ({placeholders})"
+        )
+        parameters = (self._schema, name, *self._FUNCTION_TYPES)
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(query, parameters)
+            row = cursor.fetchone()
+            return row[0] if row else None
+        except Exception:
+            raise MigrationError(
+                f"Não foi possível ler a definição da Function '{name}' no SQL Server."
+            ) from None
+        finally:
+            cursor.close()
+
     def close(self) -> None:
         self._connection.close()
 
@@ -107,6 +130,34 @@ class PostgresTarget:
             raise
         except Exception:
             raise MigrationError("Não foi possível validar o destino PostgreSQL.") from None
+        finally:
+            cursor.close()
+
+    def function_exists(self, name: str) -> bool:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(
+                "SELECT EXISTS ("
+                "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+                "JOIN pg_catalog.pg_namespace AS target_schema "
+                "ON target_schema.oid = proc.pronamespace "
+                "WHERE target_schema.nspname = %s AND proc.proname = %s "
+                "AND proc.prokind = 'f')",
+                (self._schema, name),
+            )
+            row = cursor.fetchone()
+            return bool(row and row[0])
+        finally:
+            cursor.close()
+
+    def create_function(self, sql: str) -> None:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(sql)
+            self._connection.commit()
+        except Exception:
+            self._connection.rollback()
+            raise
         finally:
             cursor.close()
 

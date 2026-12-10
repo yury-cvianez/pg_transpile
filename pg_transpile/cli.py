@@ -7,7 +7,12 @@ from typing import TextIO
 
 from .adapters import DatabaseConnector
 from .errors import MigrationError
-from .migration_run import MigrationRun, MigrationSelection
+from .migration_run import (
+    FunctionMigrationStatus,
+    MigrationRun,
+    MigrationRunResult,
+    MigrationSelection,
+)
 from .selection import ConsoleSelector
 
 
@@ -21,7 +26,9 @@ def main(
 ) -> int:
     output = sys.stdout if output is None else output
     error_output = sys.stderr if error_output is None else error_output
-    parser = argparse.ArgumentParser(description="Conecta e seleciona objetos SQL Server para migração.")
+    parser = argparse.ArgumentParser(
+        description="Conecta, seleciona objetos SQL Server e migra Functions suportadas."
+    )
     parser.add_argument("--credentials", required=True, help="Caminho do arquivo JSON de credenciais.")
     args = parser.parse_args(argv)
 
@@ -31,7 +38,7 @@ def main(
         ConsoleSelector(output=output) if selector is None else selector,
     )
     try:
-        selection = run.execute()
+        result = run.execute()
     except MigrationError as error:
         print(f"Erro: {error}", file=error_output)
         return 1
@@ -39,8 +46,31 @@ def main(
         print("Seleção cancelada.", file=error_output)
         return 130
 
-    _print_selection(selection, output)
-    return 0
+    _print_result(result, output)
+    return int(
+        any(
+            migration.status is FunctionMigrationStatus.FAILED
+            for migration in result.function_migrations
+        )
+    )
+
+
+def _print_result(result: MigrationRunResult, output: TextIO) -> None:
+    _print_selection(result.selection, output)
+    if result.function_migrations:
+        print("\nMigração de Functions:", file=output)
+        for migration in result.function_migrations:
+            if migration.status is FunctionMigrationStatus.CREATED:
+                print(f"  {migration.name}: criada.", file=output)
+            elif migration.status is FunctionMigrationStatus.SKIPPED:
+                print(
+                    f"  {migration.name}: já existe no destino; não foi substituída.",
+                    file=output,
+                )
+            else:
+                print(f"  Falha na Function '{migration.name}': {migration.error}", file=output)
+                if migration.sql is not None:
+                    print(f"  SQL convertido:\n{migration.sql}", file=output)
 
 
 def _print_selection(selection: MigrationSelection, output: TextIO) -> None:
