@@ -429,5 +429,53 @@ class AssignmentAndRowCountRulesTests(unittest.TestCase):
             transpile_sql("CREATE FUNCTION dbo.f(@n INT OUTPUT) RETURNS INT AS BEGIN RETURN 1; END")
 
 
+class ReviewRegressionTests(unittest.TestCase):
+    """Inputs that used to produce wrong SQL instead of failing or converting."""
+
+    def test_select_distinct_assignment_is_an_assignment(self):
+        converted = transpile_sql(procedure("SELECT DISTINCT @n = a FROM dbo.T;", "@n INT OUTPUT"))
+
+        self.assertIn('        SELECT DISTINCT "a" AS "__value_1"\n', converted)
+        self.assertIn('"p"."n" := "__locals"."__assignment_row"."__value_1";', converted)
+        self.assertNotIn("REFCURSOR", converted)
+
+    def test_convert_to_integer_truncates_like_sql_server(self):
+        converted = transpile_sql(procedure("SET @n = CONVERT(INT, @d);", "@n INT OUTPUT, @d DECIMAL(5, 2)"))
+
+        self.assertIn('"p"."n" := CAST(trunc("p"."d") AS INTEGER);', converted)
+
+    def test_convert_to_varchar_without_length_uses_sql_server_default_of_30(self):
+        converted = transpile_sql(procedure("SET @s = CONVERT(VARCHAR, @n);", "@n INT, @s VARCHAR(30) OUTPUT"))
+
+        self.assertIn('"p"."s" := CAST("p"."n" AS VARCHAR(30));', converted)
+
+    def test_rejects_convert_to_bit(self):
+        with self.assertRaisesRegex(TranspileError, "CONVERT para BIT"):
+            transpile_sql(procedure("SET @b = CONVERT(BIT, @n);", "@n INT, @b BIT OUTPUT"))
+
+    def test_rejects_dynamic_sql_and_default_exec_arguments(self):
+        cases = {
+            "EXEC sp_executesql @s;": "SQL dinâmico",
+            "EXEC dbo.q @a = DEFAULT;": "DEFAULT",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@s NVARCHAR(100)"))
+
+    def test_rejects_return_and_early_result_inside_transactional_try(self):
+        rollback = "BEGIN CATCH ROLLBACK; THROW; END CATCH"
+        cases = {
+            f"BEGIN TRY BEGIN TRAN; UPDATE dbo.T SET a = 1; RETURN; COMMIT; END TRY {rollback}":
+                "RETURN dentro de BEGIN TRY",
+            f"BEGIN TRY BEGIN TRAN; UPDATE dbo.T SET a = 1; SELECT a FROM dbo.T; COMMIT; END TRY {rollback}":
+                "SELECT de resultado em BEGIN TRY só é suportado após COMMIT",
+            "BEGIN TRY SELECT a FROM dbo.T; END TRY BEGIN CATCH THROW; END CATCH":
+                "SELECT de resultado em BEGIN TRY só é suportado após COMMIT",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body))
+
+
 if __name__ == "__main__":
     unittest.main()
