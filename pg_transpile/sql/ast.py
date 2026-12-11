@@ -143,6 +143,14 @@ class SelectStatement:
     predicate: Expression | None = None
     group_by: tuple[Expression, ...] = ()
     order_by: tuple[OrderByItem, ...] = ()
+    ctes: tuple[CommonTableExpression, ...] = ()
+
+
+@dataclass(frozen=True)
+class CommonTableExpression:
+    name: Identifier
+    query: SelectStatement
+    columns: tuple[Identifier, ...] = ()
 
 
 @dataclass(frozen=True)

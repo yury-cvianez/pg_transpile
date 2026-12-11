@@ -38,18 +38,43 @@ _TYPE_NAMES = {
 _FUNCTION_NAMES = {
     "ABS": "abs",
     "AVG": "avg",
+    "CEILING": "ceiling",
     "COALESCE": "coalesce",
     "COUNT": "count",
+    "DENSE_RANK": "dense_rank",
+    "FLOOR": "floor",
+    "LAG": "lag",
+    "LEAD": "lead",
     "LOWER": "lower",
     "MAX": "max",
     "MIN": "min",
+    "NTILE": "ntile",
     "NULLIF": "nullif",
+    "RANK": "rank",
+    "REPLACE": "replace",
     "ROUND": "round",
     "ROW_NUMBER": "row_number",
+    "SUBSTRING": "substring",
     "SUM": "sum",
+    "TRIM": "trim",
     "UPPER": "upper",
+    "ISNULL": "coalesce",
+    "LEN": "length",
+    "GETDATE": "now",
+    "SYSDATETIME": "now",
+    "CHARINDEX": "strpos",
 }
 _LOCAL_VARIABLE_BLOCK = "__locals"
+
+def _rewrite_charindex(args: list[str], source: str) -> str:
+    if len(args) not in (2, 3):
+        raise TranspileError("CHARINDEX exige 2 ou 3 argumentos", source, 0)
+    if len(args) == 3:
+        raise TranspileError("CHARINDEX com posição inicial não suportado", source, 0)
+    return f"STRPOS({args[1]}, {args[0]})"
+_FUNCTION_REWRITES = {
+    "CHARINDEX": _rewrite_charindex,
+}
 
 
 def convert(
@@ -612,8 +637,38 @@ def _select(
     variable_qualifier: str | None = None,
     variable_renames: dict[str, str] | None = None,
     local_variable_names: set[str] | None = None,
+    cte_names: set[str] | None = None,
     result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
+    cte_clause = ""
+    visible_cte_names = set(cte_names or ())
+    if query.ctes:
+        definitions = []
+        for cte in query.ctes:
+            columns = (
+                " (" + ", ".join(_quote(column.parts[-1]) for column in cte.columns) + ")"
+                if cte.columns
+                else ""
+            )
+            cte_query = _select(
+                cte.query,
+                source,
+                source_schema,
+                target_schema,
+                variable_names=variable_names,
+                variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
+                cte_names=visible_cte_names,
+            )
+            definitions.append(
+                f'{_quote(cte.name.parts[-1])}{columns} AS (\n'
+                f'{cte_query}\n'
+                ")"
+            )
+            visible_cte_names.add(cte.name.parts[-1].casefold())
+        cte_clause = "WITH " + ", ".join(definitions) + "\n"
+
     items = []
     use_result_columns = (
         result_columns is not None
@@ -641,12 +696,14 @@ def _select(
         elif item.alias is not None:
             rendered += f" AS {_quote(item.alias)}"
         items.append(rendered)
-    result = "SELECT " + ", ".join(items)
+    result = cte_clause + "SELECT " + ", ".join(items)
     if query.source is not None:
-        result += "\nFROM " + _table_reference(query.source, source, source_schema, target_schema)
+        result += "\nFROM " + _table_reference(
+            query.source, source, source_schema, target_schema, visible_cte_names
+        )
     for join in query.joins:
         result += f"\n{join.kind} JOIN " + _table_reference(
-            join.table, source, source_schema, target_schema
+            join.table, source, source_schema, target_schema, visible_cte_names
         )
         result += " ON " + _expression(
             join.condition,
@@ -715,9 +772,18 @@ def _table_reference(
     source: str,
     source_schema: str | None,
     target_schema: str | None,
+    cte_names: set[str] | None = None,
 ) -> str:
+    is_cte = (
+        len(table.name.parts) == 1
+        and table.name.parts[0].casefold() in (cte_names or set())
+    )
     rendered = _identifier(
-        table.name, source_schema, target_schema, source=source, qualify=True
+        table.name,
+        source_schema,
+        target_schema,
+        source=source,
+        qualify=not is_cte,
     )
     if table.alias is not None:
         rendered += " AS " + _quote(table.alias)
@@ -830,7 +896,7 @@ def _expression(
             f"AND {_expression(expression.upper, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)}"
         )
     if isinstance(expression, ast.FunctionCall):
-        args = ", ".join(
+        rendered_args = [
             _expression(
                 argument,
                 source,
@@ -842,10 +908,16 @@ def _expression(
                 local_variable_names=local_variable_names,
             )
             for argument in expression.arguments
-        )
+        ]
+        args = ", ".join(rendered_args)
+
         if len(expression.name.parts) == 1:
-            builtin = _FUNCTION_NAMES.get(expression.name.parts[0].upper())
-            if builtin is not None:
+            upper = expression.name.parts[0].upper()
+            rewrite = _FUNCTION_REWRITES.get(upper)
+            builtin = _FUNCTION_NAMES.get(upper)
+            if rewrite is not None:
+                rendered = rewrite(rendered_args, source)
+            elif builtin is not None:
                 rendered = f"{builtin}({args})"
             else:
                 function_name = _identifier(
@@ -1104,7 +1176,7 @@ def _infer_result_expression_type(
             return "BIGINT"
         if name == "COUNT":
             return "INTEGER"
-        if name in {"SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "COALESCE"} and expression.arguments:
+        if name in {"SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "COALESCE", "ISNULL"} and expression.arguments:
             return _infer_result_expression_type(
                 expression.arguments[0], columns, variables, source
             )

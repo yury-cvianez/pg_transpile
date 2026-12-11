@@ -134,7 +134,7 @@ class Parser:
             table = self._parse_identifier()
             self._expect(";")
             return ast.DropTable(table)
-        if self._current().text.upper() == "SELECT":
+        if self._current().text.upper() in {"SELECT", "WITH"}:
             query = self._parse_select(allow_order_by=True)
             self._expect(";")
             return ast.Query(query)
@@ -146,7 +146,7 @@ class Parser:
             query = None
             if self._match("VALUES"):
                 values = self._parse_expression_list()
-            elif self._current().text.upper() == "SELECT":
+            elif self._current().text.upper() in {"SELECT", "WITH"}:
                 query = self._parse_select(allow_order_by=True)
             else:
                 self._fail("Esperado VALUES ou SELECT após INSERT")
@@ -297,7 +297,19 @@ class Parser:
         self._validate_declarations(parameters, tuple(declarations))
         return ast.ProcedureDefinition(name, parameters, tuple(declarations), tuple(statements))
 
-    def _validate_query_qualifiers(self, query: ast.SelectStatement) -> None:
+    def _validate_query_qualifiers(
+        self,
+        query: ast.SelectStatement,
+        available_ctes: set[str] | None = None,
+    ) -> None:
+        known_ctes = set(available_ctes or ())
+        for cte in query.ctes:
+            cte_name = cte.name.parts[-1].casefold()
+            if cte_name in known_ctes:
+                self._fail(f"CTE duplicada: {cte.name.parts[-1]}")
+            self._validate_query_qualifiers(cte.query, known_ctes)
+            known_ctes.add(cte_name)
+
         tables = tuple(
             table
             for table in (query.source, *(join.table for join in query.joins))
@@ -311,6 +323,7 @@ class Parser:
             qualifiers.add(qualifier)
             if table.alias is None:
                 qualifiers.add(".".join(table.name.parts).casefold())
+        qualifiers.update(known_ctes)
 
         expressions = [item.expression for item in query.items]
         expressions.extend(query.group_by)
@@ -422,6 +435,24 @@ class Parser:
         return ast.DataType(token.text.upper(), tuple(arguments), token.start)
 
     def _parse_select(self, *, allow_order_by: bool = False) -> ast.SelectStatement:
+        ctes = []
+        if self._match("WITH"):
+            while True:
+                name = self._parse_identifier()
+                if len(name.parts) != 1:
+                    self._fail("Nome de CTE deve ser não qualificado")
+                columns = (
+                    self._parse_identifier_list()
+                    if self._current().text == "("
+                    else ()
+                )
+                self._expect("AS")
+                self._expect("(")
+                query = self._parse_select(allow_order_by=allow_order_by)
+                self._expect(")")
+                ctes.append(ast.CommonTableExpression(name, query, columns))
+                if not self._match(","):
+                    break
         self._expect("SELECT")
         items = []
         while True:
@@ -479,7 +510,7 @@ class Parser:
                     break
             order_by = tuple(ordering)
         return ast.SelectStatement(
-            tuple(items), source, tuple(joins), predicate, group_by, order_by
+            tuple(items), source, tuple(joins), predicate, group_by, order_by, tuple(ctes)
         )
 
     def _parse_table_reference(self) -> ast.TableReference:

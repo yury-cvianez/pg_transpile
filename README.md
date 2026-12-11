@@ -53,7 +53,7 @@ postgres_sql = transpile_sql(
 )
 ```
 
-The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. During migration, a source Procedure with one result shape and determinable result-column metadata becomes a PostgreSQL table-returning Function; a Procedure without a result `SELECT` stays a PostgreSQL Procedure. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Call a converted result-producing routine with `SELECT`:
+The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with named CTEs, `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. During migration, a source Procedure with one result shape and determinable result-column metadata becomes a PostgreSQL table-returning Function; a Procedure without a result `SELECT` stays a PostgreSQL Procedure. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Call a converted result-producing routine with `SELECT`:
 
 ```sql
 SELECT * FROM "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31');

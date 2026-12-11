@@ -272,6 +272,25 @@ END"""
         )
         self.assertNotIn("REFCURSOR", converted)
 
+    def test_converts_cte_in_procedure_result_query(self):
+        source = (
+            "CREATE PROCEDURE dbo.ReadItems AS BEGIN "
+            "WITH Items AS (SELECT id FROM dbo.Item) "
+            "SELECT id FROM Items; END"
+        )
+
+        converted = transpile_sql(
+            source, procedure_result_columns=(("id", "int"),)
+        )
+
+        self.assertIn('RETURNS TABLE ("id" INTEGER)', converted)
+        self.assertIn(
+            'RETURN QUERY\n    WITH "Items" AS (\n'
+            '    SELECT "id"\n    FROM "dbo"."Item"\n    )\n'
+            '    SELECT CAST("id" AS INTEGER) AS "id"\n    FROM "Items";',
+            converted,
+        )
+
     def test_renames_procedure_variables_that_conflict_with_function_columns(self):
         source = (
             "CREATE PROCEDURE dbo.ReadValue @input INT AS BEGIN "
@@ -339,6 +358,45 @@ SELECT "id", "name"
 FROM "dbo"."Customer"
 WHERE "active" = 1;''',
         )
+
+    def test_converts_view_with_common_table_expression(self):
+        source = """CREATE VIEW dbo.VW_ResumoPedidos AS
+WITH ResumoItens AS (
+    SELECT pedido_id, SUM(quantidade) AS total_itens
+    FROM dbo.ItensPedido
+    GROUP BY pedido_id
+)
+SELECT R.pedido_id, R.total_itens
+FROM ResumoItens AS R;"""
+
+        self.assertEqual(
+            transpile_sql(source),
+            '''CREATE VIEW "dbo"."VW_ResumoPedidos" AS
+WITH "ResumoItens" AS (
+SELECT "pedido_id", sum("quantidade") AS "total_itens"
+FROM "dbo"."ItensPedido"
+GROUP BY "pedido_id"
+)
+SELECT "R"."pedido_id", "R"."total_itens"
+FROM "ResumoItens" AS "R";''',
+        )
+
+    def test_converts_view_with_multiple_ctes_and_column_aliases(self):
+        source = (
+            "CREATE VIEW dbo.v AS WITH FirstCte (item_id) AS "
+            "(SELECT id FROM dbo.Item), SecondCte AS "
+            "(SELECT item_id FROM FirstCte) "
+            "SELECT item_id FROM SecondCte;"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn(
+            'WITH "FirstCte" ("item_id") AS (\nSELECT "id"\nFROM "dbo"."Item"\n), '
+            '"SecondCte" AS (\nSELECT "item_id"\nFROM "FirstCte"\n)',
+            converted,
+        )
+        self.assertTrue(converted.endswith('SELECT "item_id"\nFROM "SecondCte";'))
 
     def test_converts_between_expression_in_view_and_function(self):
         view = "CREATE VIEW dbo.v AS SELECT id FROM dbo.Item WHERE id BETWEEN 1 AND 3;"

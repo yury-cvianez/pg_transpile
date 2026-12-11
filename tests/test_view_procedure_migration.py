@@ -15,7 +15,10 @@ class MemorySource:
             ObjectKind.VIEW: {
                 "unsupported_view": "CREATE VIEW dbo.Unsupported AS SELECT id FROM dbo.Item JOIN dbo.Other ON Item.id = Other.id",
                 "db_error_view": "CREATE VIEW dbo.db_error_view AS SELECT 1 AS value",
-                "good_view": "CREATE VIEW dbo.GoodView AS SELECT id FROM dbo.Item",
+                "good_view": (
+                    "CREATE VIEW dbo.GoodView AS WITH Items AS "
+                    "(SELECT id FROM dbo.Item) SELECT id FROM Items"
+                ),
             },
             ObjectKind.PROCEDURE: {
                 "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN EXEC dbo.Other; END",
@@ -204,6 +207,10 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         )
         self.assertEqual(len(target.created_views), 1)
         self.assertIn('CREATE VIEW "app"."GoodView"', target.created_views[0])
+        self.assertIn(
+            'WITH "Items" AS (\nSELECT "id"\nFROM "app"."Item"\n)\nSELECT "id"\nFROM "Items"',
+            target.created_views[0],
+        )
         self.assertEqual(len(target.created_procedures), 2)
         self.assertIn('CREATE PROCEDURE "app"."GoodProc"', target.created_procedures[0])
         self.assertIn('CREATE PROCEDURE "app"."overloaded_proc"("id" INTEGER)', target.created_procedures[1])
