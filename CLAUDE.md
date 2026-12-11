@@ -59,6 +59,10 @@ e infraestrutura. Você presta atenção aos detalhes, preza pela organização 
 
 Issues e specs ficam em arquivos Markdown em `.scratch/<feature>/`. Veja `docs/agents/issue-tracker.md`.
 
+### Triage labels
+
+Rótulos canônicos padrão (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`), registrados na linha `Status:` da issue. Veja `docs/agents/triage-labels.md`.
+
 ### Domain docs
 
 Repo de contexto único; leia `GLOSSARY.md` e os ADRs em `docs/adr/` quando forem relevantes. Veja `docs/agents/domain.md`.
