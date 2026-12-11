@@ -68,7 +68,18 @@ class SqlServerCatalog:
             cursor.close()
 
     def get_function_definition(self, name: str) -> str | None:
-        placeholders = ", ".join("?" for _ in self._FUNCTION_TYPES)
+        return self._get_definition(name, ObjectKind.FUNCTION, self._FUNCTION_TYPES)
+
+    def get_view_definition(self, name: str) -> str | None:
+        return self._get_definition(name, ObjectKind.VIEW, ("V",))
+
+    def get_procedure_definition(self, name: str) -> str | None:
+        return self._get_definition(name, ObjectKind.PROCEDURE, self._PROCEDURE_TYPES)
+
+    def _get_definition(
+        self, name: str, kind: ObjectKind, object_types: tuple[str, ...]
+    ) -> str | None:
+        placeholders = ", ".join("?" for _ in object_types)
         query = (
             "SELECT module.definition "
             "FROM sys.sql_modules AS module "
@@ -77,7 +88,7 @@ class SqlServerCatalog:
             "WHERE source_schema.name = ? AND obj.name = ? "
             f"AND obj.type IN ({placeholders})"
         )
-        parameters = (self._schema, name, *self._FUNCTION_TYPES)
+        parameters = (self._schema, name, *object_types)
         cursor = self._connection.cursor()
         try:
             cursor.execute(query, parameters)
@@ -85,7 +96,7 @@ class SqlServerCatalog:
             return row[0] if row else None
         except Exception:
             raise MigrationError(
-                f"Não foi possível ler a definição da Function '{name}' no SQL Server."
+                f"Não foi possível ler a definição da {kind.value} '{name}' no SQL Server."
             ) from None
         finally:
             cursor.close()
@@ -134,6 +145,28 @@ class PostgresTarget:
             cursor.close()
 
     def function_exists(self, name: str) -> bool:
+        return self._object_exists(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+            "JOIN pg_catalog.pg_namespace AS target_schema "
+            "ON target_schema.oid = proc.pronamespace "
+            "WHERE target_schema.nspname = %s AND proc.proname = %s "
+            "AND proc.prokind = 'f')",
+            name,
+        )
+
+    def view_exists(self, name: str) -> bool:
+        return self._object_exists(
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_class AS relation "
+            "JOIN pg_catalog.pg_namespace AS target_schema "
+            "ON target_schema.oid = relation.relnamespace "
+            "WHERE target_schema.nspname = %s AND relation.relname = %s "
+            "AND relation.relkind = 'v')",
+            name,
+        )
+
+    def procedure_exists(self, name: str, argument_types: tuple[str, ...]) -> bool:
         cursor = self._connection.cursor()
         try:
             cursor.execute(
@@ -142,15 +175,37 @@ class PostgresTarget:
                 "JOIN pg_catalog.pg_namespace AS target_schema "
                 "ON target_schema.oid = proc.pronamespace "
                 "WHERE target_schema.nspname = %s AND proc.proname = %s "
-                "AND proc.prokind = 'f')",
-                (self._schema, name),
+                "AND proc.prokind = 'p' AND proc.pronargs = %s "
+                "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
+                "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
+                "FROM unnest(%s::text[]) WITH ORDINALITY "
+                "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' '))",
+                (self._schema, name, len(argument_types), list(argument_types)),
             )
             row = cursor.fetchone()
             return bool(row and row[0])
         finally:
             cursor.close()
 
+    def _object_exists(self, query: str, name: str) -> bool:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(query, (self._schema, name))
+            row = cursor.fetchone()
+            return bool(row and row[0])
+        finally:
+            cursor.close()
+
     def create_function(self, sql: str) -> None:
+        self._create_object(sql)
+
+    def create_view(self, sql: str) -> None:
+        self._create_object(sql)
+
+    def create_procedure(self, sql: str) -> None:
+        self._create_object(sql)
+
+    def _create_object(self, sql: str) -> None:
         cursor = self._connection.cursor()
         try:
             cursor.execute(sql)

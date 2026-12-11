@@ -7,6 +7,9 @@ from typing import ContextManager, Protocol, Sequence
 
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
+from .sql import ast
+from .sql.converter import postgres_data_type
+from .sql.parser import parse
 from .transpiler import transpile_sql
 
 
@@ -23,24 +26,30 @@ class MigrationSelection:
     procedures: tuple[str, ...]
 
 
-class FunctionMigrationStatus(Enum):
+class MigrationStatus(Enum):
     CREATED = "created"
     SKIPPED = "skipped"
     FAILED = "failed"
 
 
 @dataclass(frozen=True)
-class FunctionMigrationResult:
+class ObjectMigrationResult:
     name: str
-    status: FunctionMigrationStatus
+    status: MigrationStatus
     sql: str | None = None
     error: str | None = None
+
+
+FunctionMigrationStatus = MigrationStatus
+FunctionMigrationResult = ObjectMigrationResult
 
 
 @dataclass(frozen=True)
 class MigrationRunResult:
     selection: MigrationSelection
-    function_migrations: tuple[FunctionMigrationResult, ...]
+    function_migrations: tuple[ObjectMigrationResult, ...]
+    view_migrations: tuple[ObjectMigrationResult, ...] = ()
+    procedure_migrations: tuple[ObjectMigrationResult, ...] = ()
 
 
 class SourceCatalog(Protocol):
@@ -50,6 +59,10 @@ class SourceCatalog(Protocol):
 
     def get_function_definition(self, name: str) -> str | None: ...
 
+    def get_view_definition(self, name: str) -> str | None: ...
+
+    def get_procedure_definition(self, name: str) -> str | None: ...
+
 
 class TargetCatalog(Protocol):
     def validate(self) -> None: ...
@@ -57,6 +70,14 @@ class TargetCatalog(Protocol):
     def function_exists(self, name: str) -> bool: ...
 
     def create_function(self, sql: str) -> None: ...
+
+    def view_exists(self, name: str) -> bool: ...
+
+    def procedure_exists(self, name: str, argument_types: tuple[str, ...]) -> bool: ...
+
+    def create_view(self, sql: str) -> None: ...
+
+    def create_procedure(self, sql: str) -> None: ...
 
 
 class DatabaseConnector(Protocol):
@@ -70,7 +91,7 @@ class ObjectSelector(Protocol):
 
 
 class MigrationRun:
-    """Connect, select objects, and migrate supported Functions independently."""
+    """Connect, select objects, and migrate supported objects independently."""
 
     def __init__(
         self,
@@ -88,16 +109,15 @@ class MigrationRun:
             source.validate()
             target.validate()
             selected: dict[ObjectKind, tuple[str, ...]] = {}
-            function_migrations: tuple[FunctionMigrationResult, ...] = ()
+            migrations: dict[ObjectKind, tuple[ObjectMigrationResult, ...]] = {}
             for kind in (ObjectKind.FUNCTION, ObjectKind.VIEW, ObjectKind.PROCEDURE):
                 names = tuple(source.list_objects(kind))
                 choices = tuple(self._selector.select(kind, names)) if names else ()
                 _validate_selection(kind, names, choices)
                 selected[kind] = choices
-                if kind is ObjectKind.FUNCTION:
-                    function_migrations = _migrate_functions(
-                        choices, source, target, credentials
-                    )
+                migrations[kind] = _migrate_objects(
+                    choices, kind, source, target, credentials
+                )
 
         return MigrationRunResult(
             selection=MigrationSelection(
@@ -105,44 +125,101 @@ class MigrationRun:
                 views=selected[ObjectKind.VIEW],
                 procedures=selected[ObjectKind.PROCEDURE],
             ),
-            function_migrations=function_migrations,
+            function_migrations=migrations[ObjectKind.FUNCTION],
+            view_migrations=migrations[ObjectKind.VIEW],
+            procedure_migrations=migrations[ObjectKind.PROCEDURE],
         )
 
 
-def _migrate_functions(
+def _migrate_objects(
     names: tuple[str, ...],
+    kind: ObjectKind,
     source: SourceCatalog,
     target: TargetCatalog,
     credentials: MigrationCredentials,
-) -> tuple[FunctionMigrationResult, ...]:
+) -> tuple[ObjectMigrationResult, ...]:
     results = []
     for name in names:
         converted_sql = None
         try:
-            if target.function_exists(name):
+            definition = None
+            argument_types: tuple[str, ...] = ()
+            if kind is ObjectKind.PROCEDURE:
+                definition = _object_definition(source, kind, name)
+                if not definition:
+                    raise MigrationError(
+                        f"A definição T-SQL da {kind.value} não está disponível."
+                    )
+                parsed = parse(definition)
+                if not isinstance(parsed, ast.ProcedureDefinition):
+                    raise MigrationError(
+                        f"A definição de '{name}' não é uma Procedure T-SQL."
+                    )
+                argument_types = tuple(
+                    postgres_data_type(parameter.data_type, definition)
+                    for parameter in parsed.parameters
+                )
+            if _object_exists(target, kind, name, argument_types):
                 results.append(
-                    FunctionMigrationResult(name, FunctionMigrationStatus.SKIPPED)
+                    ObjectMigrationResult(name, MigrationStatus.SKIPPED)
                 )
                 continue
-            definition = source.get_function_definition(name)
+            if definition is None:
+                definition = _object_definition(source, kind, name)
             if not definition:
-                raise MigrationError("A definição T-SQL não está disponível.")
+                raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
             converted_sql = transpile_sql(
                 definition,
                 source_schema=credentials.source.schema,
                 target_schema=credentials.target.schema,
             )
-            target.create_function(converted_sql)
+            _create_object(target, kind, converted_sql)
             results.append(
-                FunctionMigrationResult(name, FunctionMigrationStatus.CREATED)
+                ObjectMigrationResult(name, MigrationStatus.CREATED)
             )
         except Exception as error:
             results.append(
-                FunctionMigrationResult(
-                    name, FunctionMigrationStatus.FAILED, sql=converted_sql, error=str(error)
+                ObjectMigrationResult(
+                    name, MigrationStatus.FAILED, sql=converted_sql, error=str(error)
                 )
             )
     return tuple(results)
+
+
+def _object_definition(source: SourceCatalog, kind: ObjectKind, name: str) -> str | None:
+    if kind is ObjectKind.FUNCTION:
+        return source.get_function_definition(name)
+    if kind is ObjectKind.VIEW:
+        return source.get_view_definition(name)
+    if kind is ObjectKind.PROCEDURE:
+        return source.get_procedure_definition(name)
+    raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
+
+
+def _object_exists(
+    target: TargetCatalog,
+    kind: ObjectKind,
+    name: str,
+    argument_types: tuple[str, ...] = (),
+) -> bool:
+    if kind is ObjectKind.FUNCTION:
+        return target.function_exists(name)
+    if kind is ObjectKind.VIEW:
+        return target.view_exists(name)
+    if kind is ObjectKind.PROCEDURE:
+        return target.procedure_exists(name, argument_types)
+    raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
+
+
+def _create_object(target: TargetCatalog, kind: ObjectKind, sql: str) -> None:
+    if kind is ObjectKind.FUNCTION:
+        target.create_function(sql)
+    elif kind is ObjectKind.VIEW:
+        target.create_view(sql)
+    elif kind is ObjectKind.PROCEDURE:
+        target.create_procedure(sql)
+    else:
+        raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
 
 
 def _validate_selection(

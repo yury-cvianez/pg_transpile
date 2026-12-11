@@ -38,6 +38,12 @@ class FakeSource:
         self.read_names.append(name)
         return self.definitions.get(name)
 
+    def get_view_definition(self, name):
+        return f"CREATE VIEW dbo.{name} AS SELECT 1 AS value"
+
+    def get_procedure_definition(self, name):
+        return f"CREATE PROCEDURE dbo.{name} AS BEGIN END"
+
 
 class FakeTarget:
     def __init__(self, validation_error=None):
@@ -53,8 +59,20 @@ class FakeTarget:
     def function_exists(self, _name):
         return False
 
+    def view_exists(self, _name):
+        return False
+
+    def procedure_exists(self, _name):
+        return False
+
     def create_function(self, sql):
         self.created_functions.append(sql)
+
+    def create_view(self, _sql):
+        pass
+
+    def create_procedure(self, _sql):
+        pass
 
 
 class FakeConnector:

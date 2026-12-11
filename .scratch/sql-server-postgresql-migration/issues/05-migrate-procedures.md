@@ -4,11 +4,11 @@
 
 **Blocked by:** 01: Conectar aos bancos e selecionar objetos; 02: Criar o núcleo de análise e conversão SQL.
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] Uma Procedure suportada é lida do SQL Server, convertida e criada no banco e schema de destino.
-- [ ] Identificadores preservam a grafia original e recebem aspas PostgreSQL quando necessário.
-- [ ] Uma conversão não suportada informa o nome da Procedure e o trecho não convertido; o objeto não é criado parcialmente.
-- [ ] Uma falha de criação informa o nome do objeto, o SQL convertido e o erro do PostgreSQL, e o processamento continua para as demais Procedures.
-- [ ] Uma Procedure existente no destino não é substituída.
-- [ ] O fluxo é verificado pela Interface de `MigrationRun`, cobrindo criação e falhas observáveis sem executar Procedures para comparar resultados.
+- [x] Uma Procedure suportada é lida do SQL Server, convertida e criada no banco e schema de destino.
+- [x] Identificadores preservam a grafia original e recebem aspas PostgreSQL quando necessário.
+- [x] Uma conversão não suportada informa o nome da Procedure e o trecho não convertido; o objeto não é criado parcialmente.
+- [x] Uma falha de criação informa o nome do objeto, o SQL convertido e o erro do PostgreSQL, e o processamento continua para as demais Procedures.
+- [x] Uma Procedure existente no destino não é substituída.
+- [x] O fluxo é verificado pela Interface de `MigrationRun`, cobrindo criação e falhas observáveis sem executar Procedures para comparar resultados.

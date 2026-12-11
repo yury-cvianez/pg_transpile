@@ -38,7 +38,7 @@ Run the interactive connection and selection flow:
 python -m pg_transpile --credentials /path/to/credentials.json
 ```
 
-The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. For each non-empty list, enter object numbers separated by commas, `todos` to select all, or press Enter to select none. Selected Functions are read, converted, and created in the configured PostgreSQL schema. Existing Functions are skipped; conversion or creation failures are reported per Function and do not stop subsequent Functions. Views and Procedures are currently only selected, pending their migration tickets.
+The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. For each non-empty list, enter object numbers separated by commas, `todos` to select all, or press Enter to select none. Selected objects are read, converted, and created in the configured PostgreSQL schema. Objects already present in the target are skipped; conversion or creation failures are reported per object and do not stop later objects.
 
 ## Transpile supported definitions
 
@@ -53,7 +53,7 @@ postgres_sql = transpile_sql(
 )
 ```
 
-The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, and `INNER JOIN`/`LEFT JOIN`; and Procedures with local variables, conditional blocks, and single-row `INSERT`, `UPDATE`, and `DELETE` statements. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library. The interactive migration flow currently creates selected Functions; Views and Procedures can be transpiled through `transpile_sql` but are not yet created by that flow.
+The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, and `INNER JOIN`/`LEFT JOIN`; and Procedures with local variables, conditional blocks, and single-row `INSERT`, `UPDATE`, and `DELETE` statements. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
 
 Run the automated tests with:
 

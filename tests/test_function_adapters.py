@@ -41,7 +41,7 @@ class FakeConnection:
         self.rollbacks += 1
 
 
-class FunctionAdapterTests(unittest.TestCase):
+class CatalogAdapterTests(unittest.TestCase):
     def test_sql_server_reads_definition_by_schema_and_name(self):
         cursor = FakeCursor(row=("CREATE FUNCTION dbo.Calculate() ...",))
         source = SqlServerCatalog(
@@ -57,6 +57,36 @@ class FunctionAdapterTests(unittest.TestCase):
         self.assertEqual(cursor.parameters[:2], ("dbo", "Calculate"))
         self.assertTrue(cursor.closed)
 
+    def test_sql_server_reads_view_definition_by_schema_and_name(self):
+        cursor = FakeCursor(row=("CREATE VIEW dbo.Active AS SELECT 1 AS value",))
+        source = SqlServerCatalog(
+            FakeConnection(cursor),
+            SourceCredentials("server", "database", "dbo", "reader", "secret"),
+        )
+
+        definition = source.get_view_definition("Active")
+
+        self.assertEqual(definition, "CREATE VIEW dbo.Active AS SELECT 1 AS value")
+        self.assertIn("sys.sql_modules", cursor.query)
+        self.assertIn("obj.type IN (?)", cursor.query)
+        self.assertEqual(cursor.parameters, ("dbo", "Active", "V"))
+        self.assertTrue(cursor.closed)
+
+    def test_sql_server_reads_procedure_definition_by_schema_and_name(self):
+        cursor = FakeCursor(row=("CREATE PROCEDURE dbo.Refresh AS BEGIN END",))
+        source = SqlServerCatalog(
+            FakeConnection(cursor),
+            SourceCredentials("server", "database", "dbo", "reader", "secret"),
+        )
+
+        definition = source.get_procedure_definition("Refresh")
+
+        self.assertEqual(definition, "CREATE PROCEDURE dbo.Refresh AS BEGIN END")
+        self.assertIn("sys.sql_modules", cursor.query)
+        self.assertIn("obj.type IN (?, ?, ?)", cursor.query)
+        self.assertEqual(cursor.parameters, ("dbo", "Refresh", "P", "PC", "X"))
+        self.assertTrue(cursor.closed)
+
     def test_postgres_checks_function_in_configured_schema(self):
         cursor = FakeCursor(row=(True,))
         target = PostgresTarget(
@@ -68,6 +98,29 @@ class FunctionAdapterTests(unittest.TestCase):
         self.assertIn("pg_catalog.pg_proc", cursor.query)
         self.assertEqual(cursor.parameters, ("app", "Calculate"))
         self.assertTrue(cursor.closed)
+
+    def test_postgres_checks_view_and_procedure_in_configured_schema(self):
+        view_cursor = FakeCursor(row=(True,))
+        procedure_cursor = FakeCursor(row=(True,))
+        credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
+        target = PostgresTarget(FakeConnection(view_cursor), credentials)
+
+        self.assertTrue(target.view_exists("Active"))
+        self.assertIn("pg_catalog.pg_class", view_cursor.query)
+        self.assertIn("relation.relkind = 'v'", view_cursor.query)
+        self.assertEqual(view_cursor.parameters, ("app", "Active"))
+
+        target = PostgresTarget(FakeConnection(procedure_cursor), credentials)
+        self.assertTrue(target.procedure_exists("Refresh", ("INTEGER",)))
+        self.assertIn("pg_catalog.pg_proc", procedure_cursor.query)
+        self.assertIn("proc.prokind = 'p'", procedure_cursor.query)
+        self.assertIn("proc.proargtypes::text", procedure_cursor.query)
+        self.assertEqual(
+            procedure_cursor.parameters,
+            ("app", "Refresh", 1, ["INTEGER"]),
+        )
+        self.assertTrue(view_cursor.closed)
+        self.assertTrue(procedure_cursor.closed)
 
     def test_postgres_commits_each_created_function(self):
         cursor = FakeCursor()
@@ -83,6 +136,29 @@ class FunctionAdapterTests(unittest.TestCase):
         self.assertEqual(connection.commits, 1)
         self.assertEqual(connection.rollbacks, 0)
         self.assertTrue(cursor.closed)
+
+    def test_postgres_commits_each_created_view_and_procedure(self):
+        view_cursor = FakeCursor()
+        procedure_cursor = FakeCursor()
+        view_connection = FakeConnection(view_cursor)
+        procedure_connection = FakeConnection(procedure_cursor)
+        target_credentials = TargetCredentials(
+            "host", 5432, "database", "app", "writer", "secret"
+        )
+
+        PostgresTarget(view_connection, target_credentials).create_view("CREATE VIEW app.v AS SELECT 1")
+        PostgresTarget(procedure_connection, target_credentials).create_procedure(
+            "CREATE PROCEDURE app.p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$"
+        )
+
+        self.assertEqual(view_cursor.query, "CREATE VIEW app.v AS SELECT 1")
+        self.assertEqual(procedure_cursor.query, "CREATE PROCEDURE app.p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$")
+        self.assertEqual(view_connection.commits, 1)
+        self.assertEqual(procedure_connection.commits, 1)
+        self.assertEqual(view_connection.rollbacks, 0)
+        self.assertEqual(procedure_connection.rollbacks, 0)
+        self.assertTrue(view_cursor.closed)
+        self.assertTrue(procedure_cursor.closed)
 
     def test_postgres_rolls_back_failed_function_creation(self):
         cursor = FakeCursor(execute_error=RuntimeError("syntax error"))

@@ -1,0 +1,215 @@
+import json
+import tempfile
+import unittest
+from contextlib import contextmanager
+from io import StringIO
+from pathlib import Path
+
+from pg_transpile.cli import main
+from pg_transpile.migration_run import MigrationRun, MigrationStatus, ObjectKind
+
+
+class MemorySource:
+    def __init__(self):
+        self.definitions = {
+            ObjectKind.VIEW: {
+                "unsupported_view": "CREATE VIEW dbo.Unsupported AS SELECT id FROM dbo.Item JOIN dbo.Other ON Item.id = Other.id",
+                "db_error_view": "CREATE VIEW dbo.db_error_view AS SELECT 1 AS value",
+                "good_view": "CREATE VIEW dbo.GoodView AS SELECT id FROM dbo.Item",
+            },
+            ObjectKind.PROCEDURE: {
+                "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN SELECT 1; END",
+                "db_error_proc": "CREATE PROCEDURE dbo.db_error_proc AS BEGIN END",
+                "good_proc": "CREATE PROCEDURE dbo.GoodProc AS BEGIN END",
+                "already_proc": "CREATE PROCEDURE dbo.already_proc AS BEGIN END",
+                "overloaded_proc": "CREATE PROCEDURE dbo.overloaded_proc @id INT AS BEGIN END",
+            },
+        }
+        self.reads = []
+
+    def validate(self):
+        pass
+
+    def list_objects(self, kind):
+        if kind is ObjectKind.VIEW:
+            return ("unsupported_view", "db_error_view", "good_view", "already_view")
+        if kind is ObjectKind.PROCEDURE:
+            return (
+                "unsupported_proc",
+                "db_error_proc",
+                "good_proc",
+                "already_proc",
+                "overloaded_proc",
+            )
+        return ()
+
+    def get_function_definition(self, _name):
+        raise AssertionError("Function was not selected")
+
+    def get_view_definition(self, name):
+        self.reads.append((ObjectKind.VIEW, name))
+        return self.definitions[ObjectKind.VIEW].get(name)
+
+    def get_procedure_definition(self, name):
+        self.reads.append((ObjectKind.PROCEDURE, name))
+        return self.definitions[ObjectKind.PROCEDURE].get(name)
+
+
+class MemoryTarget:
+    def __init__(self):
+        self.created_views = []
+        self.created_procedures = []
+
+    def validate(self):
+        pass
+
+    def view_exists(self, name):
+        return name == "already_view"
+
+    def procedure_exists(self, name, argument_types):
+        return (name == "already_proc" and not argument_types) or (
+            name == "overloaded_proc" and argument_types == ("TEXT",)
+        )
+
+    def create_view(self, sql):
+        if '"db_error_view"' in sql:
+            raise RuntimeError("view creation failed")
+        self.created_views.append(sql)
+
+    def create_procedure(self, sql):
+        if '"db_error_proc"' in sql:
+            raise RuntimeError("procedure creation failed")
+        self.created_procedures.append(sql)
+
+
+class MemoryConnector:
+    def __init__(self, source, target):
+        self.source = source
+        self.target = target
+
+    @contextmanager
+    def connect(self, _credentials):
+        yield self.source, self.target
+
+
+class SelectAll:
+    def select(self, _kind, names):
+        return names
+
+
+class ViewProcedureMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.credentials_path = Path(self.directory.name) / "credentials.json"
+        self.credentials_path.write_text(
+            json.dumps(
+                {
+                    "source": {
+                        "server": "sql.example.test",
+                        "database": "source_db",
+                        "schema": "dbo",
+                        "user": "reader",
+                        "password": "secret",
+                    },
+                    "target": {
+                        "host": "postgres.example.test",
+                        "port": 5432,
+                        "database": "target_db",
+                        "schema": "app",
+                        "user": "writer",
+                        "password": "secret",
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    def tearDown(self):
+        self.directory.cleanup()
+
+    def test_migrates_selected_views_and_procedures_independently(self):
+        source = MemorySource()
+        target = MemoryTarget()
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            SelectAll(),
+        ).execute()
+
+        self.assertEqual(
+            {item.name: item.status for item in result.view_migrations},
+            {
+                "unsupported_view": MigrationStatus.FAILED,
+                "db_error_view": MigrationStatus.FAILED,
+                "good_view": MigrationStatus.CREATED,
+                "already_view": MigrationStatus.SKIPPED,
+            },
+        )
+        self.assertEqual(
+            {item.name: item.status for item in result.procedure_migrations},
+            {
+                "unsupported_proc": MigrationStatus.FAILED,
+                "db_error_proc": MigrationStatus.FAILED,
+                "good_proc": MigrationStatus.CREATED,
+                "already_proc": MigrationStatus.SKIPPED,
+                "overloaded_proc": MigrationStatus.CREATED,
+            },
+        )
+        self.assertEqual(
+            source.reads,
+            [
+                (ObjectKind.VIEW, "unsupported_view"),
+                (ObjectKind.VIEW, "db_error_view"),
+                (ObjectKind.VIEW, "good_view"),
+                (ObjectKind.PROCEDURE, "unsupported_proc"),
+                (ObjectKind.PROCEDURE, "db_error_proc"),
+                (ObjectKind.PROCEDURE, "good_proc"),
+                (ObjectKind.PROCEDURE, "already_proc"),
+                (ObjectKind.PROCEDURE, "overloaded_proc"),
+            ],
+        )
+        self.assertEqual(len(target.created_views), 1)
+        self.assertIn('CREATE VIEW "app"."GoodView"', target.created_views[0])
+        self.assertEqual(len(target.created_procedures), 2)
+        self.assertIn('CREATE PROCEDURE "app"."GoodProc"', target.created_procedures[0])
+        self.assertIn('CREATE PROCEDURE "app"."overloaded_proc"("id" INTEGER)', target.created_procedures[1])
+        self.assertIsNone(result.view_migrations[0].sql)
+        self.assertIn("JOIN sem tipo explícito", result.view_migrations[0].error)
+        self.assertIn('CREATE VIEW "app"."db_error_view"', result.view_migrations[1].sql)
+        self.assertIn("view creation failed", result.view_migrations[1].error)
+        self.assertIsNone(result.procedure_migrations[0].sql)
+        self.assertIn("comandos ainda não é suportado", result.procedure_migrations[0].error)
+        self.assertIn('CREATE PROCEDURE "app"."db_error_proc"', result.procedure_migrations[1].sql)
+        self.assertIn("procedure creation failed", result.procedure_migrations[1].error)
+
+    def test_cli_reports_view_and_procedure_failures_and_continues(self):
+        source = MemorySource()
+        target = MemoryTarget()
+        output = StringIO()
+        error_output = StringIO()
+
+        exit_code = main(
+            ["--credentials", str(self.credentials_path)],
+            connector=MemoryConnector(source, target),
+            selector=SelectAll(),
+            output=output,
+            error_output=error_output,
+        )
+
+        self.assertEqual(exit_code, 1)
+        self.assertIn("Falha na View 'unsupported_view'", output.getvalue())
+        self.assertIn("Falha na View 'db_error_view'", output.getvalue())
+        self.assertIn('CREATE VIEW "app"."db_error_view"', output.getvalue())
+        self.assertIn("Falha na Procedure 'unsupported_proc'", output.getvalue())
+        self.assertIn("Falha na Procedure 'db_error_proc'", output.getvalue())
+        self.assertIn('CREATE PROCEDURE "app"."db_error_proc"', output.getvalue())
+        self.assertIn("good_view: criada.", output.getvalue())
+        self.assertIn("good_proc: criada.", output.getvalue())
+        self.assertIn("overloaded_proc: criada.", output.getvalue())
+        self.assertEqual(error_output.getvalue(), "")
+        self.assertEqual(len(target.created_views), 1)
+        self.assertEqual(len(target.created_procedures), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

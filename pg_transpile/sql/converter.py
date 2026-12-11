@@ -238,6 +238,11 @@ def _parameter(parameter: ast.Parameter, source: str) -> str:
     return f"{_quote(parameter.name)} {_data_type(parameter.data_type, source)}"
 
 
+def postgres_data_type(data_type: ast.DataType, source: str = "") -> str:
+    """Render one supported source type as its PostgreSQL type."""
+    return _data_type(data_type, source)
+
+
 def _parameters(parameters: tuple[ast.Parameter, ...], source: str) -> str:
     return ", ".join(_parameter(parameter, source) for parameter in parameters)
 
