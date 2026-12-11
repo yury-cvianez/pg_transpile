@@ -6,8 +6,10 @@ from .lexer import Token, TokenKind, tokenize
 
 
 _STRUCTURAL_KEYWORDS = {
-    "ALTER", "AS", "BEGIN", "CREATE", "DECLARE", "ELSE", "END", "FROM", "FUNCTION", "IF", "NOT",
-    "NULL", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "VIEW", "WHERE",
+    "ALTER", "AS", "BEGIN", "CASE", "CREATE", "DECLARE", "DELETE", "ELSE", "END",
+    "FROM", "FUNCTION", "IF", "INNER", "INSERT", "INTO", "JOIN", "LEFT", "NOT",
+    "NULL", "ON", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "THEN",
+    "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
 
 
@@ -16,6 +18,7 @@ class Parser:
         self.source = source
         self.tokens = tokenize(source)
         self.index = 0
+        self._inside_procedure = False
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -46,22 +49,27 @@ class Parser:
         return_type = self._parse_data_type()
         self._expect("AS")
         self._expect("BEGIN")
-        declarations = []
-        while self._match("DECLARE"):
-            variable = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após DECLARE")
-            data_type = self._parse_data_type()
-            declarations.append(ast.Parameter(variable.text, data_type, variable.start))
-            self._expect(";")
-        self._validate_parameters((*parameters, *declarations))
+        declarations = list(self._parse_declarations())
         statements = []
         while self._current().text.upper() != "END":
-            statements.append(self._parse_function_statement())
+            statements.append(self._parse_statement())
         self._expect("END")
-        if not statements or not isinstance(statements[-1], ast.Return):
+        declarations.extend(self._statement_declarations(statements))
+        self._validate_declarations(parameters, tuple(declarations))
+        if not self._statements_guarantee_return(statements):
             self._fail("Function deve terminar com RETURN")
-        return ast.FunctionDefinition(name, parameters, return_type, tuple(declarations), tuple(statements))
+        return ast.FunctionDefinition(
+            name, parameters, return_type, tuple(declarations), tuple(statements)
+        )
 
-    def _parse_function_statement(self) -> ast.FunctionStatement:
+    def _parse_statement(self) -> ast.Statement:
+        keyword = self._current().text.upper()
+        if keyword == "RETURN" and self._inside_procedure:
+            self._fail("RETURN em Procedure não é suportado")
+        if keyword in {"INSERT", "UPDATE", "DELETE"} and not self._inside_procedure:
+            self._fail("DML em Function não é suportado")
+        if self._match("DECLARE"):
+            return ast.Declaration(self._parse_declaration_variables())
         if self._match("RETURN"):
             value = self._parse_expression()
             self._match(";")
@@ -74,23 +82,139 @@ class Parser:
             return ast.Assignment(ast.ParameterReference(target.text, target.start), value)
         if self._match("IF"):
             return self._parse_conditional()
-        self._fail("Comando de Function não suportado")
+        if self._match("INSERT"):
+            self._expect("INTO")
+            table = self._parse_identifier()
+            columns = self._parse_identifier_list()
+            self._expect("VALUES")
+            values = self._parse_expression_list()
+            self._expect(";")
+            if len(columns) != len(values):
+                self._fail("INSERT deve ter a mesma quantidade de colunas e valores")
+            return ast.Insert(table, columns, values)
+        if self._match("UPDATE"):
+            table = self._parse_identifier()
+            self._expect("SET")
+            assignments = []
+            while True:
+                column = self._parse_identifier()
+                self._expect("=")
+                assignments.append((column, self._parse_expression()))
+                if not self._match(","):
+                    break
+            predicate = self._parse_expression() if self._match("WHERE") else None
+            self._expect(";")
+            return ast.Update(table, tuple(assignments), predicate)
+        if self._match("DELETE"):
+            self._expect("FROM")
+            table = self._parse_identifier()
+            predicate = self._parse_expression() if self._match("WHERE") else None
+            self._expect(";")
+            return ast.Delete(table, predicate)
+        self._fail("Comando ainda não é suportado")
 
     def _parse_conditional(self) -> ast.Conditional:
         condition = self._parse_expression()
-        then_statements = (self._parse_function_statement(),)
+        then_statements = self._parse_statement_body()
         else_statements = ()
         if self._match("ELSE"):
             if self._match("IF"):
                 else_statements = (self._parse_conditional(),)
             else:
-                else_statements = (self._parse_function_statement(),)
+                else_statements = self._parse_statement_body()
         return ast.Conditional(condition, then_statements, else_statements)
+
+    def _parse_statement_body(self) -> tuple[ast.Statement, ...]:
+        if not self._match("BEGIN"):
+            return (self._parse_statement(),)
+        statements = []
+        while self._current().text.upper() != "END":
+            statements.append(self._parse_statement())
+        self._expect("END")
+        self._match(";")
+        return tuple(statements)
+
+    def _parse_declarations(self) -> tuple[ast.LocalVariable, ...]:
+        declarations = []
+        while self._match("DECLARE"):
+            declarations.extend(self._parse_declaration_variables())
+        return tuple(declarations)
+
+    def _parse_declaration_variables(self) -> tuple[ast.LocalVariable, ...]:
+        declarations = []
+        while True:
+            variable = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após DECLARE")
+            data_type = self._parse_data_type()
+            declarations.append(ast.LocalVariable(variable.text, data_type, variable.start))
+            if not self._match(","):
+                break
+        self._expect(";")
+        return tuple(declarations)
+
+    def _statement_declarations(
+        self, statements: list[ast.Statement] | tuple[ast.Statement, ...]
+    ) -> tuple[ast.LocalVariable, ...]:
+        declarations = []
+        for statement in statements:
+            if isinstance(statement, ast.Declaration):
+                declarations.extend(statement.variables)
+            elif isinstance(statement, ast.Conditional):
+                declarations.extend(self._statement_declarations(statement.then_statements))
+                declarations.extend(self._statement_declarations(statement.else_statements))
+        return tuple(declarations)
+
+    def _validate_declarations(
+        self,
+        parameters: tuple[ast.Parameter, ...],
+        declarations: tuple[ast.LocalVariable, ...],
+    ) -> None:
+        seen = {parameter.name.casefold() for parameter in parameters}
+        for declaration in declarations:
+            normalized = declaration.name.casefold()
+            if normalized in seen:
+                token = Token(
+                    TokenKind.PARAMETER,
+                    declaration.name,
+                    declaration.position,
+                    declaration.position,
+                )
+                self._fail(f"Variável local duplicada ou conflitante: @{declaration.name}", token)
+            seen.add(normalized)
+
+    def _statements_guarantee_return(
+        self, statements: list[ast.Statement] | tuple[ast.Statement, ...]
+    ) -> bool:
+        return any(
+            isinstance(statement, ast.Return)
+            or isinstance(statement, ast.Conditional)
+            and bool(statement.else_statements)
+            and self._statements_guarantee_return(statement.then_statements)
+            and self._statements_guarantee_return(statement.else_statements)
+            for statement in statements
+        )
+
+    def _parse_identifier_list(self) -> tuple[ast.Identifier, ...]:
+        self._expect("(")
+        identifiers = [self._parse_identifier()]
+        while self._match(","):
+            identifiers.append(self._parse_identifier())
+        self._expect(")")
+        return tuple(identifiers)
+
+    def _parse_expression_list(self) -> tuple[ast.Expression, ...]:
+        self._expect("(")
+        expressions = [self._parse_expression()]
+        while self._match(","):
+            expressions.append(self._parse_expression())
+        self._expect(")")
+        return tuple(expressions)
 
     def _parse_view(self) -> ast.ViewDefinition:
         name = self._parse_identifier()
         self._expect("AS")
-        return ast.ViewDefinition(name, self._parse_select())
+        query = self._parse_select()
+        self._validate_query_qualifiers(query)
+        return ast.ViewDefinition(name, query)
 
     def _parse_procedure(self) -> ast.ProcedureDefinition:
         name = self._parse_identifier()
@@ -98,9 +222,79 @@ class Parser:
         self._validate_parameters(parameters)
         self._expect("AS")
         self._expect("BEGIN")
-        if not self._match("END"):
-            self._fail("Corpo de Procedure com comandos ainda não é suportado")
-        return ast.ProcedureDefinition(name, parameters)
+        declarations = list(self._parse_declarations())
+        self._inside_procedure = True
+        statements = []
+        while self._current().text.upper() != "END":
+            if self._current().text.upper() not in {
+                "RETURN", "SET", "IF", "INSERT", "UPDATE", "DELETE"
+            }:
+                self._fail("Corpo de Procedure com comandos ainda não é suportado")
+            statements.append(self._parse_statement())
+        self._expect("END")
+        self._inside_procedure = False
+        declarations.extend(self._statement_declarations(statements))
+        self._validate_declarations(parameters, tuple(declarations))
+        return ast.ProcedureDefinition(name, parameters, tuple(declarations), tuple(statements))
+
+    def _validate_query_qualifiers(self, query: ast.SelectStatement) -> None:
+        tables = tuple(
+            table
+            for table in (query.source, *(join.table for join in query.joins))
+            if table is not None
+        )
+        qualifiers: set[str] = set()
+        for table in tables:
+            qualifier = (table.alias or table.name.parts[-1]).casefold()
+            if qualifier in qualifiers:
+                self._fail(f"Alias de tabela duplicado: {qualifier}")
+            qualifiers.add(qualifier)
+            if table.alias is None:
+                qualifiers.add(".".join(table.name.parts).casefold())
+
+        expressions = [item.expression for item in query.items]
+        expressions.extend(join.condition for join in query.joins)
+        if query.predicate is not None:
+            expressions.append(query.predicate)
+        for expression in expressions:
+            self._validate_expression_qualifiers(expression, qualifiers)
+
+    def _validate_expression_qualifiers(
+        self, expression: ast.Expression, qualifiers: set[str]
+    ) -> None:
+        if isinstance(expression, ast.Identifier) and len(expression.parts) in {2, 3}:
+            qualifier = ".".join(expression.parts[:-1]).casefold()
+            if qualifier not in qualifiers:
+                token = Token(
+                    TokenKind.IDENTIFIER,
+                    expression.parts[0],
+                    expression.position,
+                    expression.position,
+                )
+                self._fail(f"Alias de tabela não declarado: {expression.parts[0]}", token)
+        elif isinstance(expression, ast.Wildcard) and expression.qualifier is not None:
+            qualifier_parts = expression.qualifier.parts
+            qualifier = ".".join(qualifier_parts).casefold()
+            if qualifier not in qualifiers:
+                self._fail(f"Alias de tabela não declarado: {'.'.join(qualifier_parts)}")
+        elif isinstance(expression, ast.FunctionCall):
+            for argument in expression.arguments:
+                self._validate_expression_qualifiers(argument, qualifiers)
+        elif isinstance(expression, ast.IsNull):
+            self._validate_expression_qualifiers(expression.expression, qualifiers)
+        elif isinstance(expression, ast.CaseExpression):
+            if expression.operand is not None:
+                self._validate_expression_qualifiers(expression.operand, qualifiers)
+            for condition, result in expression.branches:
+                self._validate_expression_qualifiers(condition, qualifiers)
+                self._validate_expression_qualifiers(result, qualifiers)
+            if expression.else_expression is not None:
+                self._validate_expression_qualifiers(expression.else_expression, qualifiers)
+        elif isinstance(expression, ast.UnaryExpression):
+            self._validate_expression_qualifiers(expression.operand, qualifiers)
+        elif isinstance(expression, ast.BinaryExpression):
+            self._validate_expression_qualifiers(expression.left, qualifiers)
+            self._validate_expression_qualifiers(expression.right, qualifiers)
 
     def _parse_parameters(self, required: bool) -> tuple[ast.Parameter, ...]:
         if not self._match("("):
@@ -133,7 +327,12 @@ class Parser:
             if normalized in seen:
                 self._fail(
                     f"Parâmetro duplicado: @{parameter.name}",
-                    Token(TokenKind.PARAMETER, parameter.name, parameter.position, parameter.position),
+                    Token(
+                        TokenKind.PARAMETER,
+                        parameter.name,
+                        parameter.position,
+                        parameter.position,
+                    ),
                 )
             seen.add(normalized)
 
@@ -167,17 +366,47 @@ class Parser:
                 break
 
         source = None
+        joins = []
         if self._match("FROM"):
-            source = self._parse_identifier()
+            source = self._parse_table_reference()
+            while self._current().text.upper() in {"INNER", "LEFT", "JOIN"}:
+                if self._match("INNER"):
+                    kind = "INNER"
+                    self._expect("JOIN")
+                elif self._match("LEFT"):
+                    kind = "LEFT"
+                    self._match("OUTER")
+                    self._expect("JOIN")
+                else:
+                    self._expect("JOIN")
+                    self._fail("JOIN sem tipo explícito não é suportado")
+                table = self._parse_table_reference()
+                self._expect("ON")
+                joins.append(ast.Join(kind, table, self._parse_expression()))
         predicate = None
         if self._match("WHERE"):
             predicate = self._parse_expression()
-        return ast.SelectStatement(tuple(items), source, predicate)
+        return ast.SelectStatement(tuple(items), source, tuple(joins), predicate)
+
+    def _parse_table_reference(self) -> ast.TableReference:
+        name = self._parse_identifier()
+        alias = None
+        if self._match("AS"):
+            alias = self._parse_identifier_part().text
+        elif self._current().kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER}:
+            alias = self._advance().text
+        return ast.TableReference(name, alias)
 
     def _parse_expression(self, minimum_precedence: int = 1) -> ast.Expression:
         left = self._parse_primary()
         while True:
             operator = self._current().text.upper()
+            if operator == "IS" and 3 >= minimum_precedence:
+                self._advance()
+                negated = self._match("NOT")
+                self._expect("NULL")
+                left = ast.IsNull(left, negated)
+                continue
             precedence = ast.BINARY_PRECEDENCE.get(operator, 0)
             if precedence < minimum_precedence:
                 return left
@@ -188,6 +417,8 @@ class Parser:
     def _parse_primary(self) -> ast.Expression:
         token = self._current()
         upper = token.text.upper()
+        if upper == "CASE":
+            return self._parse_case_expression()
         if upper == "NOT":
             self._advance()
             return ast.UnaryExpression(upper, self._parse_expression(3))
@@ -232,6 +463,23 @@ class Parser:
                 return ast.FunctionCall(name, tuple(arguments), token.start)
             return name
         self._fail("Expressão não suportada", token)
+
+    def _parse_case_expression(self) -> ast.CaseExpression:
+        self._expect("CASE")
+        operand = None if self._current().text.upper() == "WHEN" else self._parse_expression()
+        branches = []
+        while self._match("WHEN"):
+            condition = self._parse_expression()
+            self._expect("THEN")
+            result = self._parse_expression()
+            branches.append((condition, result))
+        if not branches:
+            self._fail("CASE exige ao menos um ramo WHEN")
+        else_expression = None
+        if self._match("ELSE"):
+            else_expression = self._parse_expression()
+        self._expect("END")
+        return ast.CaseExpression(operand, tuple(branches), else_expression)
 
     def _parse_identifier(self) -> ast.Identifier:
         first = self._parse_identifier_part()

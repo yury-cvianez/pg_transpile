@@ -8,6 +8,7 @@ class TranspileError(ValueError):
         self.message = message
         self.source = source
         self.position = position
-        excerpt = source[position : position + 24].splitlines()[0]
+        excerpt = source[position : position + 24].splitlines()
+        excerpt = excerpt[0] if excerpt else ""
         detail = f" próximo a {excerpt!r}" if excerpt else " no fim da entrada"
         super().__init__(f"{message} na posição {position}{detail}.")

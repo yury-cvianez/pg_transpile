@@ -38,6 +38,13 @@ class Parameter:
 
 
 @dataclass(frozen=True)
+class LocalVariable:
+    name: str
+    data_type: DataType
+    position: int = 0
+
+
+@dataclass(frozen=True)
 class Literal:
     value: str
 
@@ -75,6 +82,19 @@ class FunctionCall:
 
 
 @dataclass(frozen=True)
+class IsNull:
+    expression: Expression
+    negated: bool = False
+
+
+@dataclass(frozen=True)
+class CaseExpression:
+    operand: Expression | None
+    branches: tuple[tuple[Expression, Expression], ...]
+    else_expression: Expression | None = None
+
+
+@dataclass(frozen=True)
 class Wildcard:
     qualifier: Identifier | None = None
 
@@ -86,6 +106,8 @@ Expression = (
     | UnaryExpression
     | BinaryExpression
     | FunctionCall
+    | IsNull
+    | CaseExpression
     | Wildcard
     | None
 )
@@ -100,8 +122,22 @@ class SelectItem:
 @dataclass(frozen=True)
 class SelectStatement:
     items: tuple[SelectItem, ...]
-    source: Identifier | None = None
+    source: TableReference | None = None
+    joins: tuple[Join, ...] = ()
     predicate: Expression | None = None
+
+
+@dataclass(frozen=True)
+class TableReference:
+    name: Identifier
+    alias: str | None = None
+
+
+@dataclass(frozen=True)
+class Join:
+    kind: str
+    table: TableReference
+    condition: Expression
 
 
 @dataclass(frozen=True)
@@ -109,8 +145,8 @@ class FunctionDefinition:
     name: Identifier
     parameters: tuple[Parameter, ...]
     return_type: DataType
-    declarations: tuple[Parameter, ...]
-    statements: tuple[FunctionStatement, ...]
+    declarations: tuple[LocalVariable, ...]
+    statements: tuple[Statement, ...]
 
 
 @dataclass(frozen=True)
@@ -122,8 +158,8 @@ class Assignment:
 @dataclass(frozen=True)
 class Conditional:
     condition: Expression
-    then_statements: tuple[FunctionStatement, ...]
-    else_statements: tuple[FunctionStatement, ...] = ()
+    then_statements: tuple[Statement, ...]
+    else_statements: tuple[Statement, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -131,7 +167,32 @@ class Return:
     value: Expression
 
 
-FunctionStatement = Assignment | Conditional | Return
+@dataclass(frozen=True)
+class Declaration:
+    variables: tuple[LocalVariable, ...]
+
+
+@dataclass(frozen=True)
+class Insert:
+    table: Identifier
+    columns: tuple[Identifier, ...]
+    values: tuple[Expression, ...]
+
+
+@dataclass(frozen=True)
+class Update:
+    table: Identifier
+    assignments: tuple[tuple[Identifier, Expression], ...]
+    predicate: Expression | None = None
+
+
+@dataclass(frozen=True)
+class Delete:
+    table: Identifier
+    predicate: Expression | None = None
+
+
+Statement = Assignment | Conditional | Return | Declaration | Insert | Update | Delete
 
 
 @dataclass(frozen=True)
@@ -144,6 +205,8 @@ class ViewDefinition:
 class ProcedureDefinition:
     name: Identifier
     parameters: tuple[Parameter, ...]
+    declarations: tuple[LocalVariable, ...] = ()
+    statements: tuple[Statement, ...] = ()
 
 
 Definition = None | FunctionDefinition | ViewDefinition | ProcedureDefinition

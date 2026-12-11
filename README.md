@@ -53,7 +53,7 @@ postgres_sql = transpile_sql(
 )
 ```
 
-This first grammar supports scalar Functions with a single `RETURN` expression, Views with a basic `SELECT` list and optional single `FROM` and `WHERE`, and empty Procedures. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
+The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, and `INNER JOIN`/`LEFT JOIN`; and Procedures with local variables, conditional blocks, and single-row `INSERT`, `UPDATE`, and `DELETE` statements. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library. The interactive migration flow currently creates selected Functions; Views and Procedures can be transpiled through `transpile_sql` but are not yet created by that flow.
 
 Run the automated tests with:
 

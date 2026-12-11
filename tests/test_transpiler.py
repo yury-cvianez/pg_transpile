@@ -49,11 +49,122 @@ END;"""
         converted = transpile_sql(source)
 
         self.assertIn('LANGUAGE plpgsql', converted)
-        self.assertIn('"Classificacao" VARCHAR(20);', converted)
-        self.assertIn("IF \"Idade\" < 0 THEN", converted)
-        self.assertIn("ELSIF \"Idade\" <= 12 THEN", converted)
-        self.assertIn("\"Classificacao\" := 'Idade inválida';", converted)
-        self.assertIn('RETURN "Classificacao";', converted)
+        self.assertIn('DECLARE\n    "Classificacao" VARCHAR(20);', converted)
+        self.assertIn('IF "ClassificarIdade"."Idade" < 0 THEN', converted)
+        self.assertIn('ELSIF "ClassificarIdade"."Idade" <= 12 THEN', converted)
+        self.assertIn('"ClassificarIdade"."Classificacao" := \'Idade inválida\';', converted)
+        self.assertIn('RETURN "ClassificarIdade"."Classificacao";', converted)
+
+    def test_converts_function_with_multiple_statements_and_nested_blocks(self):
+        source = """CREATE FUNCTION dbo.Adjust(@value INT)
+RETURNS INT
+AS
+BEGIN
+    DECLARE @result INT;
+    IF @value > 0
+    BEGIN
+        SET @result = @value;
+        IF @result IS NOT NULL
+        BEGIN
+            SET @result = @result + 1;
+            SET @result = @result * 2;
+        END
+    END
+    ELSE
+    BEGIN
+        SET @result = 0;
+    END
+    RETURN @result;
+END;"""
+
+        self.assertEqual(
+            transpile_sql(source),
+            '''CREATE FUNCTION "dbo"."Adjust"("value" INTEGER)
+RETURNS INTEGER
+LANGUAGE plpgsql
+AS $function$
+DECLARE
+    "result" INTEGER;
+BEGIN
+    IF "Adjust"."value" > 0 THEN
+        "Adjust"."result" := "Adjust"."value";
+        IF "Adjust"."result" IS NOT NULL THEN
+            "Adjust"."result" := "Adjust"."result" + 1;
+            "Adjust"."result" := "Adjust"."result" * 2;
+        END IF;
+    ELSE
+        "Adjust"."result" := 0;
+    END IF;
+    RETURN "Adjust"."result";
+END;
+$function$;''',
+        )
+
+    def test_hoists_function_variable_declared_inside_conditional_block(self):
+        source = """CREATE FUNCTION dbo.ValueOrZero(@value INT)
+RETURNS INT
+AS
+BEGIN
+    IF @value > 0
+    BEGIN
+        DECLARE @result INT;
+        SET @result = @value;
+    END
+    ELSE
+    BEGIN
+        SET @result = 0;
+    END
+    RETURN @result;
+END;"""
+
+        converted = transpile_sql(source)
+
+        self.assertIn('DECLARE\n    "result" INTEGER;\nBEGIN', converted)
+        self.assertIn('IF "ValueOrZero"."value" > 0 THEN\n        "ValueOrZero"."result" := "ValueOrZero"."value";', converted)
+        self.assertNotIn("DECLARE", converted[converted.index("BEGIN"):])
+
+    def test_converts_function_that_returns_from_each_conditional_branch(self):
+        source = "CREATE FUNCTION dbo.Sign(@value INT) RETURNS INT AS BEGIN IF @value < 0 BEGIN RETURN -1; END ELSE BEGIN RETURN 1; END END"
+
+        converted = transpile_sql(source)
+
+        self.assertIn('IF "Sign"."value" < 0 THEN\n        RETURN -1;', converted)
+        self.assertIn('ELSE\n        RETURN 1;\n    END IF;', converted)
+
+    def test_converts_procedure_with_variables_conditionals_and_dml(self):
+        source = """CREATE PROCEDURE dbo.UpdateCustomer @id INT, @name VARCHAR(40)
+AS
+BEGIN
+    DECLARE @audit_name VARCHAR(40), @row_count INT;
+    IF @id IS NULL
+    BEGIN
+        DELETE FROM dbo.Customer WHERE id = @id;
+    END
+    ELSE
+    BEGIN
+        INSERT INTO dbo.CustomerAudit (customer_id, customer_name) VALUES (@id, CASE WHEN @name IS NULL THEN 'unknown' ELSE @name END);
+        UPDATE dbo.Customer SET name = @name WHERE id = @id;
+    END
+END;"""
+
+        self.assertEqual(
+            transpile_sql(source, source_schema="dbo", target_schema="app"),
+            '''CREATE PROCEDURE "app"."UpdateCustomer"("id" INTEGER, "name" VARCHAR(40))
+LANGUAGE plpgsql
+AS $procedure$
+DECLARE
+    "audit_name" VARCHAR(40);
+    "row_count" INTEGER;
+BEGIN
+    IF "UpdateCustomer"."id" IS NULL THEN
+        DELETE FROM "app"."Customer" WHERE "id" = "UpdateCustomer"."id";
+    ELSE
+        INSERT INTO "app"."CustomerAudit" ("customer_id", "customer_name") VALUES ("UpdateCustomer"."id", CASE WHEN "UpdateCustomer"."name" IS NULL THEN 'unknown' ELSE "UpdateCustomer"."name" END);
+        UPDATE "app"."Customer" SET "name" = "UpdateCustomer"."name" WHERE "id" = "UpdateCustomer"."id";
+    END IF;
+END;
+$procedure$;''',
+        )
 
     def test_maps_tsql_bit_to_numeric_flag_type(self):
         source = "CREATE FUNCTION dbo.IsActive() RETURNS BIT AS BEGIN RETURN 1; END"
@@ -72,6 +183,95 @@ SELECT "id", "name"
 FROM "dbo"."Customer"
 WHERE "active" = 1;''',
         )
+
+    def test_converts_searched_and_simple_case_expressions(self):
+        searched = "CREATE VIEW dbo.v AS SELECT CASE WHEN active = 1 THEN 'yes' ELSE 'no' END AS status FROM dbo.Item;"
+        simple = "CREATE FUNCTION dbo.f(@code INT) RETURNS VARCHAR(10) AS BEGIN RETURN CASE @code WHEN 1 THEN 'one' ELSE 'other' END; END"
+
+        self.assertEqual(
+            transpile_sql(searched),
+            '''CREATE VIEW "dbo"."v" AS
+SELECT CASE WHEN "active" = 1 THEN 'yes' ELSE 'no' END AS "status"
+FROM "dbo"."Item";''',
+        )
+        self.assertIn("SELECT CASE \"code\" WHEN 1 THEN 'one' ELSE 'other' END", transpile_sql(simple))
+
+    def test_preserves_explicit_precedence_inside_case_results(self):
+        source = "CREATE VIEW dbo.v AS SELECT CASE WHEN flag = 1 THEN (a + b) * c ELSE a + b * c END AS result FROM dbo.Item;"
+
+        self.assertEqual(
+            transpile_sql(source),
+            '''CREATE VIEW "dbo"."v" AS
+SELECT CASE WHEN "flag" = 1 THEN ("a" + "b") * "c" ELSE "a" + "b" * "c" END AS "result"
+FROM "dbo"."Item";''',
+        )
+
+    def test_converts_is_null_predicates_and_expressions(self):
+        source = "CREATE VIEW dbo.v AS SELECT id FROM dbo.Item WHERE deleted_at IS NULL OR active IS NOT NULL;"
+
+        self.assertEqual(
+            transpile_sql(source),
+            '''CREATE VIEW "dbo"."v" AS
+SELECT "id"
+FROM "dbo"."Item"
+WHERE "deleted_at" IS NULL OR "active" IS NOT NULL;''',
+        )
+
+    def test_converts_view_with_inner_and_left_joins_and_aliases(self):
+        source = """CREATE VIEW dbo.v AS
+SELECT c.id, o.total
+FROM dbo.Customer AS c
+INNER JOIN dbo.OrderHeader o ON o.customer_id = c.id
+LEFT OUTER JOIN dbo.Payment AS p ON p.order_id = o.id AND p.voided_at IS NULL
+WHERE c.disabled_at IS NULL;"""
+
+        self.assertEqual(
+            transpile_sql(source, source_schema="dbo", target_schema="app"),
+            '''CREATE VIEW "app"."v" AS
+SELECT "c"."id", "o"."total"
+FROM "app"."Customer" AS "c"
+INNER JOIN "app"."OrderHeader" AS "o" ON "o"."customer_id" = "c"."id"
+LEFT JOIN "app"."Payment" AS "p" ON "p"."order_id" = "o"."id" AND "p"."voided_at" IS NULL
+WHERE "c"."disabled_at" IS NULL;''',
+        )
+
+    def test_converts_schema_qualified_column_references(self):
+        source = "CREATE VIEW dbo.v AS SELECT dbo.Customer.id FROM dbo.Customer;"
+
+        self.assertEqual(
+            transpile_sql(source, source_schema="dbo", target_schema="app"),
+            '''CREATE VIEW "app"."v" AS
+SELECT "app"."Customer"."id"
+FROM "app"."Customer";''',
+        )
+
+    def test_rejects_unknown_or_shadowed_view_table_qualifiers(self):
+        with self.assertRaisesRegex(TranspileError, "Alias de tabela não declarado: missing"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT missing.id FROM dbo.Item AS i;")
+        with self.assertRaisesRegex(TranspileError, "Alias de tabela não declarado: Item"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT Item.id FROM dbo.Item AS i;")
+
+    def test_rejects_function_dml_and_procedure_value_return(self):
+        with self.assertRaisesRegex(TranspileError, "DML em Function não é suportado"):
+            transpile_sql("CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN DELETE FROM dbo.Item; RETURN 1; END")
+        with self.assertRaisesRegex(TranspileError, "RETURN em Procedure não é suportado"):
+            transpile_sql("CREATE PROCEDURE dbo.p AS BEGIN RETURN 1; END")
+
+    def test_rejects_function_without_a_return_on_every_path(self):
+        source = "CREATE FUNCTION dbo.f(@value INT) RETURNS INT AS BEGIN IF @value > 0 BEGIN RETURN 1; END END"
+
+        with self.assertRaisesRegex(TranspileError, "Function deve terminar com RETURN"):
+            transpile_sql(source)
+
+    def test_reports_parse_errors_at_end_of_input(self):
+        with self.assertRaisesRegex(TranspileError, "no fim da entrada"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT id FROM")
+
+    def test_rejects_join_without_supported_join_type(self):
+        source = "CREATE VIEW dbo.v AS SELECT a.id FROM dbo.A a JOIN dbo.B b ON b.id = a.id;"
+
+        with self.assertRaisesRegex(TranspileError, "JOIN sem tipo explícito"):
+            transpile_sql(source)
 
     def test_converts_empty_procedure_to_plpgsql(self):
         source = "CREATE PROCEDURE dbo.Refresh AS BEGIN END"
