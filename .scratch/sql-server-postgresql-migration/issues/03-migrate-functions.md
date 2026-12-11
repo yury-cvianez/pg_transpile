@@ -4,7 +4,7 @@
 
 **Blocked by:** 01: Conectar aos bancos e selecionar objetos; 02: Criar o núcleo de análise e conversão SQL.
 
-**Status:** completed
+**Status:** resolved
 
 - [x] Uma Function suportada é lida do SQL Server, convertida e criada no banco e schema de destino.
 - [x] Identificadores preservam a grafia original e recebem aspas PostgreSQL quando necessário.

@@ -71,6 +71,27 @@ class RowCount:
 
 
 @dataclass(frozen=True)
+class FetchStatus:
+    """T-SQL @@FETCH_STATUS: 0 when the last FETCH returned a row, else -1."""
+
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class ScopeIdentity:
+    """SCOPE_IDENTITY() read right after an INSERT ... VALUES into table."""
+
+    table: Identifier
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class Cast:
+    expression: Expression
+    data_type: DataType
+
+
+@dataclass(frozen=True)
 class UnaryExpression:
     operator: str
     operand: Expression
@@ -134,6 +155,9 @@ Expression = (
     | Identifier
     | ParameterReference
     | RowCount
+    | FetchStatus
+    | ScopeIdentity
+    | Cast
     | UnaryExpression
     | BinaryExpression
     | BetweenExpression
@@ -161,6 +185,7 @@ class SelectStatement:
     group_by: tuple[Expression, ...] = ()
     order_by: tuple[OrderByItem, ...] = ()
     ctes: tuple[CommonTableExpression, ...] = ()
+    distinct: bool = False
 
 
 @dataclass(frozen=True)
@@ -206,6 +231,88 @@ class Conditional:
 
 
 @dataclass(frozen=True)
+class While:
+    condition: Expression
+    statements: tuple[Statement, ...]
+
+
+@dataclass(frozen=True)
+class DeclareCursor:
+    name: str
+    select: SelectStatement
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class OpenCursor:
+    """OPEN right after DECLARE CURSOR; carries the cursor query."""
+
+    name: str
+    select: SelectStatement
+
+
+@dataclass(frozen=True)
+class Fetch:
+    """FETCH NEXT FROM cursor INTO targets; targets[i] receives column i."""
+
+    cursor: str
+    targets: tuple[ParameterReference, ...]
+
+
+@dataclass(frozen=True)
+class CloseCursor:
+    name: str
+
+
+@dataclass(frozen=True)
+class DeallocateCursor:
+    name: str
+
+
+@dataclass(frozen=True)
+class ExecuteArgument:
+    value: Expression
+    name: str | None = None
+    output: bool = False
+
+
+@dataclass(frozen=True)
+class Execute:
+    """EXEC of another Procedure; T-SQL copies back only OUTPUT arguments."""
+
+    procedure: Identifier
+    arguments: tuple[ExecuteArgument, ...]
+
+
+@dataclass(frozen=True)
+class TryCatch:
+    """BEGIN TRY/CATCH; transaction control of the ADR 0002 pattern is removed."""
+
+    try_statements: tuple[Statement, ...]
+    catch_statements: tuple[Statement, ...]
+
+
+@dataclass(frozen=True)
+class BeginTransaction:
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class CommitTransaction:
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class RollbackTransaction:
+    position: int = 0
+
+
+@dataclass(frozen=True)
+class Rethrow:
+    """THROW; without arguments inside BEGIN CATCH."""
+
+
+@dataclass(frozen=True)
 class Return:
     """RETURN; value is None only for a bare RETURN in a Procedure."""
 
@@ -243,6 +350,14 @@ class CreateTempTable:
 
 
 @dataclass(frozen=True)
+class CreateTempTableAs:
+    """SELECT ... INTO #table."""
+
+    table: Identifier
+    select: SelectStatement
+
+
+@dataclass(frozen=True)
 class DropTable:
     table: Identifier
 
@@ -257,9 +372,14 @@ class Insert:
 
 @dataclass(frozen=True)
 class Update:
+    """UPDATE; with source, it is UPDATE alias ... FROM source INNER JOIN joins."""
+
     table: Identifier
     assignments: tuple[tuple[Identifier, Expression], ...]
     predicate: Expression | None = None
+    source: TableReference | None = None
+    joins: tuple[Join, ...] = ()
+    ctes: tuple[CommonTableExpression, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -282,11 +402,38 @@ class SelectAssignment:
 
 
 Statement = (
-    Assignment | Conditional | Return | Declaration | NoOp | Throw | CreateTempTable
-    | DropTable | Insert | Update | Delete | Query | SelectAssignment
+    Assignment | Conditional | While | Return | Declaration | NoOp | Throw | CreateTempTable
+    | CreateTempTableAs
+    | DropTable | Insert | Update | Delete | Query | SelectAssignment | Execute
+    | DeclareCursor | OpenCursor | Fetch | CloseCursor | DeallocateCursor
+    | TryCatch | BeginTransaction | CommitTransaction | RollbackTransaction | Rethrow
 )
 
+TRANSACTION_STATEMENTS = (BeginTransaction, CommitTransaction, RollbackTransaction)
+
 ROW_AFFECTING_STATEMENTS = (Insert, Update, Delete, SelectAssignment)
+DATA_CHANGING_STATEMENTS = (
+    Insert, Update, Delete, Execute, CreateTempTable, CreateTempTableAs, DropTable
+)
+
+
+def nested_blocks(statement: Statement) -> tuple[tuple[Statement, ...], ...]:
+    """Statement blocks directly nested in a statement, in source order."""
+    if isinstance(statement, Conditional):
+        return (statement.then_statements, statement.else_statements)
+    if isinstance(statement, While):
+        return (statement.statements,)
+    if isinstance(statement, TryCatch):
+        return (statement.try_statements, statement.catch_statements)
+    return ()
+
+
+def all_statements(statements: tuple[Statement, ...]):
+    """Every statement, including nested ones, in source order."""
+    for statement in statements:
+        yield statement
+        for block in nested_blocks(statement):
+            yield from all_statements(block)
 
 
 @dataclass(frozen=True)

@@ -2,10 +2,15 @@
 
 **What to build:** Uma Procedure pode obter a identidade gerada por um `INSERT`, montar uma tabela temporária com `SELECT … INTO` e atualizar uma tabela a partir de um JOIN com CTE.
 
-**Status:** needs-triage
+**Status:** resolved
 
-- [ ] `INSERT …; SET @id = SCOPE_IDENTITY()` vira `INSERT … RETURNING … INTO`, aceito só logo após o `INSERT`.
-- [ ] `CONVERT(tipo, expr)` vira `CAST`.
-- [ ] `IF OBJECT_ID('tempdb..#x') IS NOT NULL DROP TABLE #x` vira `DROP TABLE IF EXISTS`.
-- [ ] `SELECT … INTO #tmp FROM …` vira `CREATE TEMP TABLE … AS`.
-- [ ] `;WITH cte AS (…) UPDATE alias SET … FROM tabela alias JOIN cte …` vira `UPDATE … FROM` do PostgreSQL.
+- [x] `INSERT …; SET @id = SCOPE_IDENTITY()` vira `INSERT … RETURNING … INTO`, aceito só logo após o `INSERT`.
+- [x] `CONVERT(tipo, expr)` vira `CAST`.
+- [x] `IF OBJECT_ID('tempdb..#x') IS NOT NULL DROP TABLE #x` vira `DROP TABLE IF EXISTS`.
+- [x] `SELECT … INTO #tmp FROM …` vira `CREATE TEMP TABLE … AS`.
+- [x] `;WITH cte AS (…) UPDATE alias SET … FROM tabela alias JOIN cte …` vira `UPDATE … FROM` do PostgreSQL.
+
+## Comments
+
+- `SCOPE_IDENTITY()` só é aceito logo depois de `INSERT … VALUES` e vira `currval` da sequência identity/serial da tabela, que não é afetada por sequências usadas em triggers.
+- `OBJECT_ID('tempdb..#x')` vira `to_regclass('pg_temp."x"')`.

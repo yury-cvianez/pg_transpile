@@ -1,0 +1,433 @@
+import unittest
+
+from pg_transpile.transpiler import TranspileError, transpile_sql
+
+
+def procedure(body: str, parameters: str = "") -> str:
+    return f"CREATE PROCEDURE dbo.p {parameters} AS BEGIN {body} END"
+
+
+class TransactionOptionTests(unittest.TestCase):
+    def test_xact_abort_on_needs_no_postgresql_statement(self):
+        converted = transpile_sql(procedure("SET XACT_ABORT ON; DELETE FROM dbo.Item;"))
+
+        self.assertNotIn("XACT_ABORT", converted)
+        self.assertIn('DELETE FROM "dbo"."Item";', converted)
+
+    def test_rejects_xact_abort_off(self):
+        with self.assertRaisesRegex(TranspileError, "SET XACT_ABORT OFF não é suportado"):
+            transpile_sql(procedure("SET XACT_ABORT OFF;"))
+
+
+class WhileTests(unittest.TestCase):
+    def test_converts_while_block_to_loop(self):
+        converted = transpile_sql(
+            procedure(
+                "DECLARE @i INT; SET @i = 0; "
+                "WHILE @i < 3 BEGIN DECLARE @step INT; SET @step = 1; SET @i = @i + @step; END;"
+            )
+        )
+
+        self.assertIn(
+            '    WHILE "__locals"."i" < 3 LOOP\n'
+            '        "__locals"."step" := 1;\n'
+            '        "__locals"."i" := "__locals"."i" + "__locals"."step";\n'
+            "    END LOOP;",
+            converted,
+        )
+        self.assertIn('    "step" INTEGER;', converted)
+
+    def test_rejects_result_select_inside_while(self):
+        with self.assertRaisesRegex(TranspileError, "SELECT de resultado dentro de WHILE"):
+            transpile_sql(procedure("WHILE @n > 0 BEGIN SELECT @n AS n; SET @n = @n - 1; END", "@n INT"))
+
+
+class ExecuteTests(unittest.TestCase):
+    def test_converts_exec_with_named_arguments_to_call(self):
+        converted = transpile_sql(
+            procedure(
+                "DECLARE @ok BIT, @msg NVARCHAR(10), @id INT; SET @id = 1; "
+                "EXEC dbo.Validate @Id = @id, @Ok = @ok OUTPUT, @Msg = @msg OUT, @Limit = 10;"
+            )
+        )
+
+        self.assertIn(
+            '    "__locals"."__copy_id" := "__locals"."id";\n'
+            '    CALL "dbo"."Validate"("Id" => "__locals"."__copy_id", '
+            '"Ok" => "__locals"."ok", "Msg" => "__locals"."msg", "Limit" => 10);',
+            converted,
+        )
+        self.assertIn('    "__copy_id" INTEGER;', converted)
+
+    def test_input_only_variable_is_passed_by_copy_so_callee_cannot_change_it(self):
+        converted = transpile_sql(
+            procedure("EXECUTE dbo.Touch @value, 5;", "@value INT")
+        )
+
+        self.assertIn(
+            '    "__locals"."__copy_value" := "p"."value";\n'
+            '    CALL "dbo"."Touch"("__locals"."__copy_value", 5);',
+            converted,
+        )
+
+    def test_maps_callee_schema_like_other_references(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE src.p AS BEGIN EXEC src.Other; END",
+            source_schema="src",
+            target_schema="dst",
+        )
+
+        self.assertIn('    CALL "dst"."Other"();', converted)
+
+    def test_rejects_unsupported_exec_forms(self):
+        cases = {
+            "EXEC dbo.Other 1 OUTPUT;": "OUTPUT exige uma variável",
+            "EXEC dbo.Other @a = 1, 2;": "argumentos nomeados e posicionais",
+            "DECLARE @r INT; EXEC @r = dbo.Other;": "status de retorno",
+            "EXEC ('SELECT 1');": "SQL dinâmico",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body))
+
+
+class ConvertAndIdentityTests(unittest.TestCase):
+    def test_converts_convert_to_cast(self):
+        converted = transpile_sql(
+            procedure(
+                "SET @n = CONVERT(INT, @text); SET @text = CONVERT(VARCHAR(10), @n);",
+                "@n INT OUTPUT, @text VARCHAR(10) OUTPUT",
+            )
+        )
+
+        self.assertIn('"p"."n" := CAST("p"."text" AS INTEGER);', converted)
+        self.assertIn('"p"."text" := CAST("p"."n" AS VARCHAR(10));', converted)
+
+    def test_rejects_convert_with_style(self):
+        with self.assertRaisesRegex(TranspileError, "CONVERT com estilo"):
+            transpile_sql(procedure("SET @d = CONVERT(VARCHAR(10), @d, 103);", "@d VARCHAR(10) OUTPUT"))
+
+    def test_scope_identity_reads_identity_sequence_of_the_preceding_insert(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE src.p @id INT OUTPUT AS BEGIN "
+            "INSERT INTO src.Lote (Nome) VALUES ('a'); "
+            "SET @id = CONVERT(INT, SCOPE_IDENTITY()); END",
+            source_schema="src",
+            target_schema="dst",
+        )
+
+        self.assertIn(
+            '    "p"."id" := CAST((SELECT currval(pg_get_serial_sequence('
+            "attribute.attrelid::regclass::text, attribute.attname)) "
+            "FROM pg_catalog.pg_attribute AS attribute "
+            "WHERE attribute.attrelid = '\"dst\".\"Lote\"'::regclass "
+            "AND attribute.attnum > 0 AND NOT attribute.attisdropped "
+            "AND pg_get_serial_sequence(attribute.attrelid::regclass::text, attribute.attname) IS NOT NULL) "
+            "AS INTEGER);",
+            converted,
+        )
+
+    def test_rejects_scope_identity_not_right_after_insert_values(self):
+        cases = (
+            "SET @id = SCOPE_IDENTITY();",
+            "UPDATE dbo.T SET a = 1; SET @id = SCOPE_IDENTITY();",
+            "INSERT INTO dbo.T (a) SELECT a FROM dbo.U; SET @id = SCOPE_IDENTITY();",
+            "INSERT INTO dbo.T (a) VALUES (1); SET @n = 1; SET @id = SCOPE_IDENTITY();",
+        )
+        for body in cases:
+            with self.subTest(body=body), self.assertRaisesRegex(
+                TranspileError, "SCOPE_IDENTITY"
+            ):
+                transpile_sql(procedure(body, "@id INT OUTPUT, @n INT OUTPUT"))
+
+
+class TemporaryTableTests(unittest.TestCase):
+    def test_object_id_of_temp_table_checks_session_temp_schema(self):
+        converted = transpile_sql(
+            procedure("IF OBJECT_ID('tempdb..#Fila') IS NOT NULL DROP TABLE #Fila;")
+        )
+
+        self.assertIn(
+            "    IF to_regclass('pg_temp.\"Fila\"') IS NOT NULL THEN\n"
+            '        DROP TABLE "Fila";\n'
+            "    END IF;",
+            converted,
+        )
+
+    def test_rejects_object_id_of_other_objects(self):
+        for call in ("OBJECT_ID('dbo.T')", "OBJECT_ID('tempdb..#T', 'U')", "OBJECT_ID('tempdb..##T')"):
+            with self.subTest(call=call), self.assertRaisesRegex(TranspileError, "OBJECT_ID"):
+                transpile_sql(procedure(f"IF {call} IS NOT NULL DROP TABLE #T;"))
+
+    def test_select_into_temp_table_creates_it_from_the_query(self):
+        converted = transpile_sql(
+            procedure(
+                "SELECT ROW_NUMBER() OVER (ORDER BY P.Id) AS Seq, P.Id INTO #Fila "
+                "FROM dbo.Pedidos P WHERE P.Status IN ('A', 'B');"
+            )
+        )
+
+        self.assertIn(
+            '    CREATE TEMP TABLE "Fila" AS\n'
+            '    SELECT row_number() OVER (ORDER BY "P"."Id") AS "Seq", "P"."Id"\n'
+            '    FROM "dbo"."Pedidos" AS "P"\n'
+            "    WHERE \"P\".\"Status\" IN ('A', 'B');",
+            converted,
+        )
+
+    def test_rejects_select_into_non_temporary_table(self):
+        for target in ("dbo.Copia", "##Global"):
+            with self.subTest(target=target), self.assertRaisesRegex(
+                TranspileError, "SELECT INTO só é suportado para tabela temporária"
+            ):
+                transpile_sql(procedure(f"SELECT Id INTO {target} FROM dbo.T;"))
+
+    def test_rejects_early_return_after_select_into_temp_table(self):
+        with self.assertRaisesRegex(TranspileError, "RETURN em Procedure que cria tabela temporária"):
+            transpile_sql(procedure("SELECT Id INTO #T FROM dbo.T; IF @a = 1 RETURN;", "@a INT"))
+
+    def test_select_distinct(self):
+        converted = transpile_sql("CREATE VIEW dbo.v AS SELECT DISTINCT ClienteID FROM dbo.Pedidos")
+
+        self.assertIn('SELECT DISTINCT "ClienteID"', converted)
+
+
+CURSOR_LOOP = (
+    "DECLARE @c INT; "
+    "DECLARE Clientes CURSOR LOCAL FAST_FORWARD FOR "
+    "SELECT DISTINCT ClienteID FROM dbo.F WHERE LoteID = @lote; "
+    "OPEN Clientes; "
+    "FETCH NEXT FROM Clientes INTO @c; "
+    "WHILE @@FETCH_STATUS = 0 BEGIN EXEC dbo.X @c; FETCH NEXT FROM Clientes INTO @c; END; "
+    "CLOSE Clientes; DEALLOCATE Clientes;"
+)
+
+
+class CursorTests(unittest.TestCase):
+    def test_converts_local_cursor_loop(self):
+        converted = transpile_sql(procedure(CURSOR_LOOP, "@lote INT"))
+
+        self.assertIn(
+            '    "c" INTEGER;\n'
+            '    "Clientes" REFCURSOR;\n',
+            converted,
+        )
+        self.assertIn('    "__fetch_row" RECORD;\n    "__fetch_status" INTEGER := -1;\n', converted)
+        fetch = (
+            'FETCH NEXT FROM "__locals"."Clientes" INTO "__locals"."__fetch_row";\n'
+            "{pad}IF FOUND THEN\n"
+            '{pad}    "__locals"."c" := "__locals"."__fetch_row"."__value_1";\n'
+            '{pad}    "__locals"."__fetch_status" := 0;\n'
+            "{pad}ELSE\n"
+            '{pad}    "__locals"."__fetch_status" := -1;\n'
+            "{pad}END IF;"
+        )
+        self.assertIn(
+            '    OPEN "__locals"."Clientes" FOR\n'
+            '        SELECT DISTINCT "ClienteID" AS "__value_1"\n'
+            '        FROM "dbo"."F"\n'
+            '        WHERE "LoteID" = "p"."lote";\n'
+            "    " + fetch.format(pad="    ") + "\n"
+            '    WHILE "__locals"."__fetch_status" = 0 LOOP\n',
+            converted,
+        )
+        self.assertIn(
+            "        " + fetch.format(pad="        ") + "\n"
+            "    END LOOP;\n"
+            '    CLOSE "__locals"."Clientes";\n'
+            "END;",
+            converted,
+        )
+
+    def test_rejects_unsupported_cursor_forms(self):
+        cases = {
+            "DECLARE c CURSOR FOR SELECT 1; OPEN c;": "Cursor sem LOCAL",
+            "DECLARE c CURSOR LOCAL SCROLL FOR SELECT 1; OPEN c;": "Opção de cursor não suportada: SCROLL",
+            "DECLARE c CURSOR LOCAL FOR SELECT * FROM dbo.T; OPEN c;": r"SELECT \*",
+            "DECLARE c CURSOR LOCAL FOR SELECT 1; SET @n = 1; OPEN c;": "OPEN deve vir logo após",
+            "DECLARE c CURSOR LOCAL FOR SELECT 1; OPEN c; CLOSE c; OPEN c;": "OPEN deve vir logo após",
+            "DECLARE c CURSOR LOCAL FOR SELECT 1; OPEN c; FETCH PRIOR FROM c INTO @n;": "Somente FETCH NEXT",
+            "DECLARE c CURSOR LOCAL FOR SELECT 1, 2; OPEN c; FETCH NEXT FROM c INTO @n;": "mesma quantidade",
+            "FETCH NEXT FROM c INTO @n;": "Cursor não declarado: c",
+            "IF @@FETCH_STATUS = 0 SET @n = 1;": "@@FETCH_STATUS só é suportado após FETCH",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@n INT OUTPUT"))
+
+    def test_rejects_cursor_named_like_a_variable(self):
+        with self.assertRaisesRegex(TranspileError, "Cursor com o mesmo nome de variável: n"):
+            transpile_sql(
+                procedure("DECLARE n CURSOR LOCAL FOR SELECT 1; OPEN n; CLOSE n;", "@n INT")
+            )
+
+
+class UpdateFromTests(unittest.TestCase):
+    def test_converts_update_from_join_with_cte(self):
+        converted = transpile_sql(
+            procedure(
+                "SET NOCOUNT ON; "
+                ";WITH Ranking AS (SELECT FechamentoID, ROW_NUMBER() OVER (ORDER BY Valor DESC) AS Posicao "
+                "FROM dbo.F WHERE LoteID = @lote) "
+                "UPDATE FP SET FP.RankingLote = RP.Posicao "
+                "FROM dbo.F FP INNER JOIN Ranking RP ON RP.FechamentoID = FP.FechamentoID "
+                "WHERE FP.Ativo = 1 OR FP.Ativo IS NULL;",
+                "@lote INT",
+            )
+        )
+
+        self.assertIn(
+            '    WITH "Ranking" AS (\n'
+            '    SELECT "FechamentoID", row_number() OVER (ORDER BY "Valor" DESC) AS "Posicao"\n'
+            '    FROM "dbo"."F"\n'
+            '    WHERE "LoteID" = "p"."lote"\n'
+            "    )\n"
+            '    UPDATE "dbo"."F" AS "FP" SET "RankingLote" = "RP"."Posicao"\n'
+            '    FROM "Ranking" AS "RP"\n'
+            '    WHERE "RP"."FechamentoID" = "FP"."FechamentoID" '
+            'AND ("FP"."Ativo" = 1 OR "FP"."Ativo" IS NULL);',
+            converted,
+        )
+
+    def test_update_strips_target_qualifier_from_set_columns(self):
+        converted = transpile_sql(procedure("UPDATE dbo.T SET T.a = 1;"))
+
+        self.assertIn('    UPDATE "dbo"."T" SET "a" = 1;', converted)
+
+    def test_rejects_unsupported_update_from_forms(self):
+        cases = {
+            "UPDATE X SET a = 1 FROM dbo.T T;": "alvo seja a primeira tabela do FROM",
+            "UPDATE T SET a = 1 FROM dbo.T T LEFT JOIN dbo.U U ON U.id = T.id;": "só suporta INNER JOIN",
+            "UPDATE T SET U.a = 1 FROM dbo.T T INNER JOIN dbo.U U ON U.id = T.id;": "qualificada por outra tabela",
+            "WITH c AS (SELECT 1 AS a) DELETE FROM dbo.T;": "WITH só é suportado",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body))
+
+
+class TryCatchTests(unittest.TestCase):
+    def test_converts_transactional_try_catch_to_exception_block(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY "
+                "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT TRANSACTION; SELECT a FROM dbo.T; "
+                "END TRY "
+                "BEGIN CATCH "
+                "IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION; SET @n = NULL; THROW; "
+                "END CATCH;",
+                "@n INT OUTPUT",
+            ),
+            procedure_results_as_function=False,
+        )
+
+        self.assertIn(
+            "    BEGIN\n"
+            '        DELETE FROM "dbo"."T";\n'
+            '        "resultado" := \'resultado\';\n'
+            '        OPEN "resultado" FOR\n'
+            '        SELECT "a"\n'
+            '        FROM "dbo"."T";\n'
+            "    EXCEPTION WHEN OTHERS THEN\n"
+            '        "p"."n" := NULL;\n'
+            "        RAISE;\n"
+            "    END;",
+            converted,
+        )
+        self.assertNotIn("COMMIT", converted)
+        self.assertNotIn("ROLLBACK", converted)
+
+    def test_try_catch_without_transaction_or_data_changes(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY SET @n = 1 / @n; END TRY BEGIN CATCH SET @n = 0; END CATCH",
+                "@n INT OUTPUT",
+            )
+        )
+
+        self.assertIn(
+            "    BEGIN\n"
+            '        "p"."n" := 1 / "p"."n";\n'
+            "    EXCEPTION WHEN OTHERS THEN\n"
+            '        "p"."n" := 0;\n'
+            "    END;",
+            converted,
+        )
+
+    def test_rejects_transaction_control_outside_the_supported_pattern(self):
+        tran = "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT;"
+        rollback = "BEGIN CATCH ROLLBACK; END CATCH"
+        cases = {
+            "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT;": "Controle de transação só é suportado",
+            f"BEGIN TRY DELETE FROM dbo.T; {tran} END TRY {rollback}": "Controle de transação só é suportado",
+            f"BEGIN TRY BEGIN TRANSACTION; DELETE FROM dbo.T; END TRY {rollback}": "exige um COMMIT",
+            f"BEGIN TRY BEGIN TRANSACTION; IF @n = 1 COMMIT; END TRY {rollback}": "exige um COMMIT",
+            f"BEGIN TRY {tran} DELETE FROM dbo.U; END TRY {rollback}": "Após COMMIT, só SELECT",
+            f"BEGIN TRY {tran} END TRY BEGIN CATCH SET @n = 1; END CATCH": "deve começar com ROLLBACK",
+            f"BEGIN TRY {tran} END TRY BEGIN CATCH ROLLBACK; DELETE FROM dbo.Log; END CATCH": "BEGIN CATCH",
+            "BEGIN TRY DELETE FROM dbo.T; END TRY BEGIN CATCH SET @n = 1; END CATCH": "sem transação",
+            f"BEGIN TRY BEGIN TRY SET @n = 1; END TRY BEGIN CATCH THROW; END CATCH END TRY {rollback}": "aninhado",
+            "THROW;": "THROW sem argumentos só é suportado em BEGIN CATCH",
+            "IF @@TRANCOUNT = 1 SET @n = 1;": "@@TRANCOUNT só é suportado",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@n INT OUTPUT"))
+
+
+class OutputWithResultTests(unittest.TestCase):
+    SOURCE = "CREATE PROCEDURE dbo.p @n INT OUTPUT AS BEGIN SET @n = 1; SELECT 1 AS v; END"
+
+    def test_procedure_with_output_and_result_stays_procedure_with_cursor(self):
+        converted = transpile_sql(self.SOURCE)
+
+        self.assertIn(
+            'CREATE PROCEDURE "dbo"."p"(INOUT "n" INTEGER, OUT "resultado" REFCURSOR)', converted
+        )
+        self.assertIn('    OPEN "resultado" FOR\n    SELECT 1 AS "v";', converted)
+
+    def test_rejects_forcing_procedure_with_output_into_table_function(self):
+        with self.assertRaisesRegex(TranspileError, "parâmetro OUTPUT e conjunto de resultados"):
+            transpile_sql(self.SOURCE, procedure_results_as_function=True)
+
+
+class AssignmentAndRowCountRulesTests(unittest.TestCase):
+    def test_zero_rows_keep_values_because_assignment_happens_inside_the_loop(self):
+        converted = transpile_sql(procedure("SELECT @v = a FROM dbo.T WHERE id = 1;", "@v INT OUTPUT"))
+
+        self.assertIn(
+            '    FOR "__locals"."__assignment_row" IN\n'
+            '        SELECT "a" AS "__value_1"\n'
+            '        FROM "dbo"."T"\n'
+            '        WHERE "id" = 1\n'
+            "    LOOP\n"
+            '        "p"."v" := "__locals"."__assignment_row"."__value_1";\n'
+            "    END LOOP;",
+            converted,
+        )
+
+    def test_rejects_unsupported_forms(self):
+        cases = {
+            "SET @n = 1; SET @n = @@ROWCOUNT;": "@@ROWCOUNT só é suportado",
+            "SET @n = @@ROWCOUNT;": "@@ROWCOUNT só é suportado",
+            "DELETE FROM dbo.T; DELETE FROM dbo.T WHERE x = @@ROWCOUNT;": "@@ROWCOUNT só é suportado",
+            "DELETE FROM dbo.T; IF @n = 0 SET @n = @@ROWCOUNT;": "@@ROWCOUNT só é suportado",
+            "SET @n = @@SPID;": "Variável global @@SPID não é suportada",
+            "SELECT @n = 1, 2;": "misturar atribuição",
+            "SELECT @n = @n + Id FROM dbo.T;": "lê a própria variável @n",
+            "IF @n IN (SELECT Id FROM dbo.T) SET @n = 1;": "IN com subconsulta",
+            "RETURN 1;": "RETURN com valor em Procedure",
+            "CREATE TABLE #t (Id INT); IF @n = 1 RETURN; DROP TABLE #t;": "tabela temporária",
+            "DECLARE @__row_count INT; DELETE FROM dbo.T; SET @n = @@ROWCOUNT;": "reservado",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@n INT OUTPUT"))
+
+    def test_rejects_output_parameter_in_function(self):
+        with self.assertRaisesRegex(TranspileError, "OUTPUT em Function"):
+            transpile_sql("CREATE FUNCTION dbo.f(@n INT OUTPUT) RETURNS INT AS BEGIN RETURN 1; END")
+
+
+if __name__ == "__main__":
+    unittest.main()

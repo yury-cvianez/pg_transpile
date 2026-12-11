@@ -4,7 +4,7 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** completed
+**Status:** resolved
 
 - [x] O lexer/tokenizer próprio transforma o texto em tokens de palavras-chave, identificadores, parâmetros, literais, operadores e pontuação, preservando posições para diagnósticos.
 - [x] As palavras-chave T-SQL e PostgreSQL vêm do vocabulário do projeto, que pode ser carregado sem `sqlparse`; a análise não depende de bibliotecas externas de parsing ou tokenização.

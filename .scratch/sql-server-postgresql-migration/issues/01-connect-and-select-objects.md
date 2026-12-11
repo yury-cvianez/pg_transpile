@@ -4,9 +4,9 @@
 
 **Blocked by:** None (can start immediately).
 
-**Status:** ready-for-agent
+**Status:** resolved
 
-- [ ] O arquivo de credenciais identifica conexões, bancos e schemas de origem e destino; o transpilador conecta aos dois bancos e valida os pré-requisitos do destino sem criar bancos ou schemas.
-- [ ] O transpilador lista os objetos na ordem Function, View e Procedure, permitindo selecionar nomes específicos ou todos em cada tipo.
-- [ ] Falhas de conexão ou configuração são apresentadas antes do processamento de objetos.
-- [ ] O comportamento do fluxo é verificado pela Interface de `MigrationRun`, usando adapters em memória para os bancos.
+- [x] O arquivo de credenciais identifica conexões, bancos e schemas de origem e destino; o transpilador conecta aos dois bancos e valida os pré-requisitos do destino sem criar bancos ou schemas.
+- [x] O transpilador lista os objetos na ordem Function, View e Procedure, permitindo selecionar nomes específicos ou todos em cada tipo.
+- [x] Falhas de conexão ou configuração são apresentadas antes do processamento de objetos.
+- [x] O comportamento do fluxo é verificado pela Interface de `MigrationRun`, usando adapters em memória para os bancos.

@@ -605,7 +605,7 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
             transpile_sql(source)
 
     def test_rejects_procedure_body_with_untranslated_statement(self):
-        source = "CREATE PROCEDURE dbo.Refresh AS BEGIN EXEC dbo.RefreshOther; END"
+        source = "CREATE PROCEDURE dbo.Refresh AS BEGIN PRINT 'refresh'; END"
 
         with self.assertRaisesRegex(TranspileError, "Comando ainda não é suportado"):
             transpile_sql(source)

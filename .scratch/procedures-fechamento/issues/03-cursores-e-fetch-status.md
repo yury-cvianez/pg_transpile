@@ -4,8 +4,13 @@
 
 **Blocked by:** 02
 
-**Status:** needs-triage
+**Status:** resolved
 
-- [ ] `DECLARE c CURSOR … FOR SELECT`, `OPEN`, `FETCH NEXT FROM c INTO @v`, `CLOSE` e `DEALLOCATE` são convertidos.
-- [ ] `@@FETCH_STATUS = 0` é aceito só depois de um `FETCH` e corresponde a `FOUND`; as demais formas são rejeitadas.
-- [ ] Os testes cobrem cursor vazio, com uma linha e com várias linhas.
+- [x] `DECLARE c CURSOR … FOR SELECT`, `OPEN`, `FETCH NEXT FROM c INTO @v`, `CLOSE` e `DEALLOCATE` são convertidos.
+- [x] `@@FETCH_STATUS = 0` é aceito só depois de um `FETCH` e corresponde a `FOUND`; as demais formas são rejeitadas.
+- [x] Os testes cobrem cursor vazio, com uma linha e com várias linhas.
+
+## Comments
+
+- O `FETCH` grava num `RECORD` oculto e só atribui às variáveis quando encontra linha, como no T-SQL. `@@FETCH_STATUS` vem de um status oculto (`0`/`-1`).
+- `OPEN` deve vir logo depois do `DECLARE CURSOR`, porque o T-SQL fixa os valores das variáveis da consulta no `DECLARE`. Só cursores `LOCAL` são aceitos.

@@ -21,7 +21,7 @@ class MemorySource:
                 ),
             },
             ObjectKind.PROCEDURE: {
-                "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN EXEC dbo.Other; END",
+                "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN PRINT 'other'; END",
                 "db_error_proc": "CREATE PROCEDURE dbo.db_error_proc AS BEGIN END",
                 "good_proc": "CREATE PROCEDURE dbo.GoodProc AS BEGIN END",
                 "already_proc": "CREATE PROCEDURE dbo.already_proc AS BEGIN END",

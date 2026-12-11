@@ -68,6 +68,9 @@ _FUNCTION_NAMES = {
 _LOCAL_VARIABLE_BLOCK = "__locals"
 _ROW_COUNT_VARIABLE = "__row_count"
 _ASSIGNMENT_ROW_VARIABLE = "__assignment_row"
+_COPY_PREFIX = "__copy_"
+_FETCH_ROW_VARIABLE = "__fetch_row"
+_FETCH_STATUS_VARIABLE = "__fetch_status"
 
 def _rewrite_charindex(args: list[str], source: str) -> str:
     if len(args) not in (2, 3):
@@ -75,8 +78,19 @@ def _rewrite_charindex(args: list[str], source: str) -> str:
     if len(args) == 3:
         raise TranspileError("CHARINDEX com posição inicial não suportado", source, 0)
     return f"STRPOS({args[1]}, {args[0]})"
+def _rewrite_object_id(args: list[str], source: str) -> str:
+    """OBJECT_ID('tempdb..#name') IS [NOT] NULL: does the session temp table exist?"""
+    match = re.fullmatch(r"'tempdb\.\.#([^#'][^']*)'", args[0]) if len(args) == 1 else None
+    if match is None:
+        raise TranspileError(
+            "OBJECT_ID só é suportado como OBJECT_ID('tempdb..#tabela')", source, 0
+        )
+    return f"to_regclass({_literal('pg_temp.' + _quote(match.group(1)))})"
+
+
 _FUNCTION_REWRITES = {
     "CHARINDEX": _rewrite_charindex,
+    "OBJECT_ID": _rewrite_object_id,
 }
 
 
@@ -111,7 +125,7 @@ def convert(
                 variable.name.casefold() for variable in definition.declarations
             }
             body_lines = _routine_header(
-                definition.declarations, definition.statements, source
+                definition.parameters, definition.declarations, definition.statements, source
             )
             body_lines.append("BEGIN")
             body_lines.extend(
@@ -146,7 +160,7 @@ def convert(
     if isinstance(definition, ast.ProcedureDefinition):
         result_count = _procedure_query_count(definition.statements)
         if procedure_results_as_function is None:
-            procedure_results_as_function = result_count > 0
+            procedure_results_as_function = procedure_converts_to_function(definition)
         if procedure_results_as_function and result_count:
             return _procedure_as_function(
                 definition,
@@ -168,7 +182,7 @@ def convert(
             variable.name.casefold() for variable in definition.declarations
         }
         body_lines = _routine_header(
-            definition.declarations, definition.statements, source
+            definition.parameters, definition.declarations, definition.statements, source
         )
         body_lines.append("BEGIN")
         if definition.statements:
@@ -266,7 +280,7 @@ def _procedure_as_function(
         variable.name.casefold() for variable in definition.declarations
     }
     body_lines = _routine_header(
-        definition.declarations, definition.statements, source, parameter_renames
+        definition.parameters, definition.declarations, definition.statements, source, parameter_renames
     )
     body_lines.append("BEGIN")
     body_lines.extend(
@@ -349,6 +363,36 @@ def _statement(
 ) -> list[str]:
     pad = "    " * indent
 
+    def render_block(statements: tuple[ast.Statement, ...]) -> list[str]:
+        return _statements(
+            statements,
+            source,
+            variable_names,
+            indent + 1,
+            source_schema,
+            target_schema,
+            procedure=procedure,
+            variable_qualifier=variable_qualifier,
+            local_variable_names=local_variable_names,
+            result_cursors=result_cursors,
+            defer_temp_cleanup=defer_temp_cleanup,
+            function_result=function_result,
+            variable_renames=variable_renames,
+            function_result_columns=function_result_columns,
+        )
+
+    def render_select(query: ast.SelectStatement) -> str:
+        return _select(
+            query,
+            source,
+            source_schema,
+            target_schema,
+            variable_names=variable_names,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+        )
+
     def render_expression(expression: ast.Expression) -> str:
         return _expression(
             expression,
@@ -379,19 +423,37 @@ def _statement(
             pad,
             render_expression,
             capture_row_count,
-            lambda query: _select(
-                query,
-                source,
-                source_schema,
-                target_schema,
-                variable_names=variable_names,
-                variable_qualifier=variable_qualifier,
-                variable_renames=variable_renames,
-                local_variable_names=local_variable_names,
-            ),
+            render_select,
         )
-    if isinstance(statement, ast.Declaration):
+    if isinstance(statement, (ast.Declaration, ast.DeclareCursor, ast.DeallocateCursor)):
         return []
+    if isinstance(statement, ast.OpenCursor):
+        query, _ = _aliased_select(statement.select)
+        rendered = render_select(query)
+        inner = pad + "    "
+        return [
+            f"{pad}OPEN {_local(statement.name)} FOR",
+            inner + rendered.replace("\n", "\n" + inner) + ";",
+        ]
+    if isinstance(statement, ast.Fetch):
+        row = _local(_FETCH_ROW_VARIABLE)
+        status = _local(_FETCH_STATUS_VARIABLE)
+        fields = _value_fields(len(statement.targets))
+        return [
+            f"{pad}FETCH NEXT FROM {_local(statement.cursor)} INTO {row};",
+            # T-SQL leaves the variables untouched when no row is fetched.
+            f"{pad}IF FOUND THEN",
+            *(
+                f"{pad}    {render_expression(target)} := {row}.{_quote(field)};"
+                for target, field in zip(statement.targets, fields)
+            ),
+            f"{pad}    {status} := 0;",
+            f"{pad}ELSE",
+            f"{pad}    {status} := -1;",
+            f"{pad}END IF;",
+        ]
+    if isinstance(statement, ast.CloseCursor):
+        return [f"{pad}CLOSE {_local(statement.name)};"]
     if isinstance(statement, ast.NoOp):
         return []
     if isinstance(statement, ast.Throw):
@@ -424,6 +486,27 @@ def _statement(
         if defer_temp_cleanup:
             lines.append(f"{pad}DROP TABLE IF EXISTS pg_temp.{table};")
         lines.append(f"{pad}CREATE TEMP TABLE {table} ({', '.join(columns)}){on_commit};")
+        return lines
+    if isinstance(statement, ast.CreateTempTableAs):
+        table = _identifier(statement.table, source=source)
+        query = _select(
+            statement.select,
+            source,
+            source_schema,
+            target_schema,
+            variable_names=variable_names,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+        )
+        lines = []
+        if defer_temp_cleanup:
+            lines.append(f"{pad}DROP TABLE IF EXISTS pg_temp.{table};")
+        on_commit = " ON COMMIT DROP" if defer_temp_cleanup else ""
+        lines.append(
+            f"{pad}CREATE TEMP TABLE {table}{on_commit} AS\n"
+            f"{pad}{query.replace(chr(10), chr(10) + pad)};"
+        )
         return lines
     if isinstance(statement, ast.DropTable):
         if defer_temp_cleanup and statement.table.parts[-1].startswith("#"):
@@ -471,24 +554,7 @@ def _statement(
         while True:
             condition = render_expression(branch.condition)
             lines.append(f"{pad}{'IF' if first else 'ELSIF'} {condition} THEN")
-            lines.extend(
-                _statements(
-                    branch.then_statements,
-                    source,
-                    variable_names,
-                    indent + 1,
-                    source_schema,
-                    target_schema,
-                    procedure=procedure,
-                    variable_qualifier=variable_qualifier,
-                    local_variable_names=local_variable_names,
-                    result_cursors=result_cursors,
-                    defer_temp_cleanup=defer_temp_cleanup,
-                    function_result=function_result,
-                    variable_renames=variable_renames,
-                    function_result_columns=function_result_columns,
-                )
-            )
+            lines.extend(render_block(branch.then_statements))
             first = False
             if (
                 len(branch.else_statements) == 1
@@ -498,27 +564,43 @@ def _statement(
                 continue
             if branch.else_statements:
                 lines.append(f"{pad}ELSE")
-                lines.extend(
-                    _statements(
-                        branch.else_statements,
-                        source,
-                        variable_names,
-                        indent + 1,
-                        source_schema,
-                        target_schema,
-                        procedure=procedure,
-                        variable_qualifier=variable_qualifier,
-                        local_variable_names=local_variable_names,
-                        result_cursors=result_cursors,
-                        defer_temp_cleanup=defer_temp_cleanup,
-                        function_result=function_result,
-                        variable_renames=variable_renames,
-                        function_result_columns=function_result_columns,
-                    )
-                )
+                lines.extend(render_block(branch.else_statements))
             break
         lines.append(f"{pad}END IF;")
         return lines
+    if isinstance(statement, ast.Execute):
+        lines = []
+        arguments = []
+        for argument in statement.arguments:
+            value = render_expression(argument.value)
+            if _passed_by_copy(argument):
+                # PL/pgSQL CALL writes INOUT results back into any variable argument;
+                # T-SQL does so only for OUTPUT ones.
+                copy = _local(_COPY_PREFIX + argument.value.name)
+                lines.append(f"{pad}{copy} := {value};")
+                value = copy
+            arguments.append(value if argument.name is None else f"{_quote(argument.name)} => {value}")
+        procedure_name = _identifier(
+            statement.procedure, source_schema, target_schema, source=source, qualify=True
+        )
+        lines.append(f"{pad}CALL {procedure_name}({', '.join(arguments)});")
+        return lines
+    if isinstance(statement, ast.TryCatch):
+        return [
+            f"{pad}BEGIN",
+            *render_block(statement.try_statements),
+            f"{pad}EXCEPTION WHEN OTHERS THEN",
+            *render_block(statement.catch_statements),
+            f"{pad}END;",
+        ]
+    if isinstance(statement, ast.Rethrow):
+        return [f"{pad}RAISE;"]
+    if isinstance(statement, ast.While):
+        return [
+            f"{pad}WHILE {render_expression(statement.condition)} LOOP",
+            *render_block(statement.statements),
+            f"{pad}END LOOP;",
+        ]
     if isinstance(statement, ast.Insert):
         table = _identifier(
             statement.table, source_schema, target_schema, source=source, qualify=True
@@ -546,18 +628,48 @@ def _statement(
             ]
         return [f"{pad}INSERT INTO {table} ({columns}) VALUES ({values});"]
     if isinstance(statement, ast.Update):
-        table = _identifier(
-            statement.table, source_schema, target_schema, source=source, qualify=True
+        cte_clause, cte_names = _cte_clause(
+            statement.ctes,
+            source,
+            source_schema,
+            target_schema,
+            None,
+            variable_names=variable_names,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
         assignments = ", ".join(
             _identifier(column, source_schema, target_schema, source=source) + " = "
             + render_expression(value)
             for column, value in statement.assignments
         )
-        rendered = f"{pad}UPDATE {table} SET {assignments}"
+        if statement.source is None:
+            table = _identifier(
+                statement.table, source_schema, target_schema, source=source, qualify=True
+            )
+            rendered = f"{cte_clause}UPDATE {table} SET {assignments}"
+            if statement.predicate is not None:
+                rendered += " WHERE " + render_expression(statement.predicate)
+            return [pad + rendered.replace("\n", "\n" + pad) + ";"]
+        # T-SQL UPDATE alias ... FROM t alias INNER JOIN x ON c: PostgreSQL takes
+        # the joined tables in FROM and their ON conditions in WHERE.
+        target = _table_reference(statement.source, source, source_schema, target_schema, cte_names)
+        rendered = f"{cte_clause}UPDATE {target} SET {assignments}"
+        if statement.joins:
+            rendered += "\nFROM " + ", ".join(
+                _table_reference(join.table, source, source_schema, target_schema, cte_names)
+                for join in statement.joins
+            )
+        conditions = [join.condition for join in statement.joins]
         if statement.predicate is not None:
-            rendered += " WHERE " + render_expression(statement.predicate)
-        return [rendered + ";"]
+            conditions.append(statement.predicate)
+        if conditions:
+            predicate = conditions[0]
+            for condition in conditions[1:]:
+                predicate = ast.BinaryExpression(predicate, "AND", condition)
+            rendered += "\nWHERE " + render_expression(predicate)
+        return [pad + rendered.replace("\n", "\n" + pad) + ";"]
     if isinstance(statement, ast.Delete):
         table = _identifier(
             statement.table, source_schema, target_schema, source=source, qualify=True
@@ -580,14 +692,7 @@ def _select_assignment(
     """Assign like T-SQL: the last row wins and zero rows keep the old values."""
     row = _local(_ASSIGNMENT_ROW_VARIABLE)
     row_count = _local(_ROW_COUNT_VARIABLE)
-    fields = tuple(f"__value_{index}" for index in range(1, len(statement.targets) + 1))
-    query = dataclasses.replace(
-        statement.select,
-        items=tuple(
-            ast.SelectItem(item.expression, field)
-            for item, field in zip(statement.select.items, fields)
-        ),
-    )
+    query, fields = _aliased_select(statement.select)
     inner = pad + "    "
     lines = [f"{pad}{row_count} := 0;"] if capture_row_count else []
     lines.append(f"{pad}FOR {row} IN")
@@ -601,7 +706,23 @@ def _select_assignment(
     return lines
 
 
+def _passed_by_copy(argument: ast.ExecuteArgument) -> bool:
+    return not argument.output and isinstance(argument.value, ast.ParameterReference)
+
+
+def _value_fields(count: int) -> tuple[str, ...]:
+    return tuple(f"__value_{index}" for index in range(1, count + 1))
+
+
+def _aliased_select(select: ast.SelectStatement) -> tuple[ast.SelectStatement, tuple[str, ...]]:
+    """Name the result columns __value_1.. so a RECORD can be read by position."""
+    fields = _value_fields(len(select.items))
+    items = tuple(ast.SelectItem(item.expression, field) for item, field in zip(select.items, fields))
+    return dataclasses.replace(select, items=items), fields
+
+
 def _routine_header(
+    parameters: tuple[ast.Parameter, ...],
     declarations: tuple[ast.LocalVariable, ...],
     statements: tuple[ast.Statement, ...],
     source: str,
@@ -617,8 +738,43 @@ def _routine_header(
         hidden.append((_ASSIGNMENT_ROW_VARIABLE, "RECORD"))
     if _any_statement(statements, _reads_row_count):
         hidden.append((_ROW_COUNT_VARIABLE, "INTEGER"))
-    for variable in declarations:
-        if variable.name.casefold() in {name for name, _ in hidden}:
+    variable_types = {
+        variable.name.casefold(): variable.data_type for variable in (*parameters, *declarations)
+    }
+    copies: dict[str, str] = {}
+    for statement in ast.all_statements(statements):
+        if isinstance(statement, ast.Execute):
+            for argument in statement.arguments:
+                if _passed_by_copy(argument):
+                    data_type = variable_types.get(argument.value.name.casefold())
+                    if data_type is None:
+                        raise TranspileError(
+                            f"Parâmetro não declarado: @{argument.value.name}",
+                            source,
+                            argument.value.position,
+                        )
+                    copies.setdefault(
+                        (_COPY_PREFIX + argument.value.name).casefold(),
+                        (_COPY_PREFIX + argument.value.name, _data_type(data_type, source)),
+                    )
+    hidden.extend(copies.values())
+    if _any_statement(statements, lambda item: isinstance(item, ast.Fetch)):
+        hidden.append((_FETCH_ROW_VARIABLE, "RECORD"))
+        hidden.append((_FETCH_STATUS_VARIABLE, "INTEGER := -1"))
+    variable_names = {variable.name.casefold() for variable in (*parameters, *declarations)}
+    cursors = []
+    for statement in ast.all_statements(statements):
+        if isinstance(statement, ast.DeclareCursor):
+            if statement.name.casefold() in variable_names:
+                raise TranspileError(
+                    f"Cursor com o mesmo nome de variável: {statement.name}",
+                    source,
+                    statement.position,
+                )
+            cursors.append((statement.name, "REFCURSOR"))
+    hidden[:0] = cursors
+    for variable in (*parameters, *declarations):
+        if variable.name.casefold() in {name.casefold() for name, _ in hidden}:
             raise TranspileError(
                 f"Nome de variável reservado pelo transpilador: @{variable.name}",
                 source,
@@ -641,11 +797,7 @@ def _local(name: str) -> str:
 def _any_statement(statements: tuple[ast.Statement, ...], predicate) -> bool:
     return any(
         predicate(statement)
-        or isinstance(statement, ast.Conditional)
-        and (
-            _any_statement(statement.then_statements, predicate)
-            or _any_statement(statement.else_statements, predicate)
-        )
+        or any(_any_statement(block, predicate) for block in ast.nested_blocks(statement))
         for statement in statements
     )
 
@@ -673,6 +825,8 @@ def _contains_row_count(expression: ast.Expression) -> bool:
         children = (expression.expression,)
     elif isinstance(expression, ast.FunctionCall):
         children = expression.arguments
+    elif isinstance(expression, ast.Cast):
+        children = (expression.expression,)
     elif isinstance(expression, ast.CaseExpression):
         children = (
             expression.operand,
@@ -812,34 +966,17 @@ def _select(
     cte_names: set[str] | None = None,
     result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
-    cte_clause = ""
-    visible_cte_names = set(cte_names or ())
-    if query.ctes:
-        definitions = []
-        for cte in query.ctes:
-            columns = (
-                " (" + ", ".join(_quote(column.parts[-1]) for column in cte.columns) + ")"
-                if cte.columns
-                else ""
-            )
-            cte_query = _select(
-                cte.query,
-                source,
-                source_schema,
-                target_schema,
-                variable_names=variable_names,
-                variable_qualifier=variable_qualifier,
-                variable_renames=variable_renames,
-                local_variable_names=local_variable_names,
-                cte_names=visible_cte_names,
-            )
-            definitions.append(
-                f'{_quote(cte.name.parts[-1])}{columns} AS (\n'
-                f'{cte_query}\n'
-                ")"
-            )
-            visible_cte_names.add(cte.name.parts[-1].casefold())
-        cte_clause = "WITH " + ", ".join(definitions) + "\n"
+    cte_clause, visible_cte_names = _cte_clause(
+        query.ctes,
+        source,
+        source_schema,
+        target_schema,
+        cte_names,
+        variable_names=variable_names,
+        variable_qualifier=variable_qualifier,
+        variable_renames=variable_renames,
+        local_variable_names=local_variable_names,
+    )
 
     items = []
     use_result_columns = (
@@ -868,7 +1005,7 @@ def _select(
         elif item.alias is not None:
             rendered += f" AS {_quote(item.alias)}"
         items.append(rendered)
-    result = cte_clause + "SELECT " + ", ".join(items)
+    result = cte_clause + ("SELECT DISTINCT " if query.distinct else "SELECT ") + ", ".join(items)
     if query.source is not None:
         result += "\nFROM " + _table_reference(
             query.source, source, source_schema, target_schema, visible_cte_names
@@ -927,6 +1064,33 @@ def _select(
             for item in query.order_by
         )
     return result
+
+
+def _cte_clause(
+    ctes: tuple[ast.CommonTableExpression, ...],
+    source: str,
+    source_schema: str | None,
+    target_schema: str | None,
+    cte_names: set[str] | None,
+    **variables,
+) -> tuple[str, set[str]]:
+    """WITH clause (empty without CTEs) and the CTE names visible after it."""
+    visible_cte_names = set(cte_names or ())
+    if not ctes:
+        return "", visible_cte_names
+    definitions = []
+    for cte in ctes:
+        columns = (
+            " (" + ", ".join(_quote(column.parts[-1]) for column in cte.columns) + ")"
+            if cte.columns
+            else ""
+        )
+        cte_query = _select(
+            cte.query, source, source_schema, target_schema, cte_names=visible_cte_names, **variables
+        )
+        definitions.append(f"{_quote(cte.name.parts[-1])}{columns} AS (\n{cte_query}\n)")
+        visible_cte_names.add(cte.name.parts[-1].casefold())
+    return "WITH " + ", ".join(definitions) + "\n", visible_cte_names
 
 
 def _is_boolean_expression(expression: ast.Expression) -> bool:
@@ -992,6 +1156,33 @@ def _expression(
         return rendered
     if isinstance(expression, ast.RowCount):
         return _local(_ROW_COUNT_VARIABLE)
+    if isinstance(expression, ast.FetchStatus):
+        return _local(_FETCH_STATUS_VARIABLE)
+    if isinstance(expression, ast.ScopeIdentity):
+        table = _identifier(
+            expression.table, source_schema, target_schema, source=source, qualify=True
+        )
+        # currval of the table's identity/serial sequence: like SCOPE_IDENTITY,
+        # sequences used by triggers do not interfere.
+        sequence = "pg_get_serial_sequence(attribute.attrelid::regclass::text, attribute.attname)"
+        return (
+            f"(SELECT currval({sequence}) FROM pg_catalog.pg_attribute AS attribute "
+            f"WHERE attribute.attrelid = {_literal(table)}::regclass "
+            "AND attribute.attnum > 0 AND NOT attribute.attisdropped "
+            f"AND {sequence} IS NOT NULL)"
+        )
+    if isinstance(expression, ast.Cast):
+        operand = _expression(
+            expression.expression,
+            source,
+            variable_names=variable_names,
+            source_schema=source_schema,
+            target_schema=target_schema,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+        )
+        return f"CAST({operand} AS {_data_type(expression.data_type, source)})"
     if isinstance(expression, ast.InExpression):
         rendered_values = ", ".join(
             _expression(value, source, 0, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)
@@ -1201,6 +1392,8 @@ def _procedure_query_count(statements: tuple[ast.Statement, ...]) -> int:
                 _procedure_query_count(statement.then_statements),
                 _procedure_query_count(statement.else_statements),
             )
+        elif isinstance(statement, ast.TryCatch):
+            count += _procedure_query_count(statement.try_statements)
     return count
 
 
@@ -1226,9 +1419,15 @@ def _result_function_parameter_renames(
     return renames
 
 
-def procedure_returns_rows(definition: ast.ProcedureDefinition) -> bool:
-    """Whether a source Procedure has a SELECT result set for its caller."""
-    return _procedure_query_count(definition.statements) > 0
+def procedure_converts_to_function(definition: ast.ProcedureDefinition) -> bool:
+    """A Procedure with a SELECT result set becomes a table Function.
+
+    With OUTPUT parameters it stays a Procedure and returns the rows in a
+    REFCURSOR, since a table Function cannot also return parameter values.
+    """
+    return _procedure_query_count(definition.statements) > 0 and not any(
+        parameter.output for parameter in definition.parameters
+    )
 
 
 def _result_cursor_names(
@@ -1256,9 +1455,8 @@ def _procedure_result_queries(
     for statement in statements:
         if isinstance(statement, ast.Query):
             queries.append(statement.select)
-        elif isinstance(statement, ast.Conditional):
-            queries.extend(_procedure_result_queries(statement.then_statements))
-            queries.extend(_procedure_result_queries(statement.else_statements))
+        for block in ast.nested_blocks(statement):
+            queries.extend(_procedure_result_queries(block))
     return tuple(queries)
 
 
@@ -1400,10 +1598,16 @@ def _procedure_query_cursors(
                 then_count = assign(statement.then_statements, start + offset)
                 else_count = assign(statement.else_statements, start + offset)
                 offset += max(then_count, else_count)
+            elif isinstance(statement, ast.TryCatch):
+                offset += assign(statement.try_statements, start + offset)
         return offset
 
     assign(statements, 0)
     return cursors
+
+
+def _literal(value: str) -> str:
+    return "'" + value.replace("'", "''") + "'"
 
 
 def _quote(value: str) -> str:

@@ -53,11 +53,42 @@ postgres_sql = transpile_sql(
 )
 ```
 
-The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with named CTEs, `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. During migration, a source Procedure with one result shape and determinable result-column metadata becomes a PostgreSQL table-returning Function; a Procedure without a result `SELECT` stays a PostgreSQL Procedure. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Call a converted result-producing routine with `SELECT`:
+The parser converts:
 
-```sql
-SELECT * FROM "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31');
-```
+- **Functions:** scalar Functions with expressions, local variables, assignments, nested `IF` blocks, `WHILE` and `RETURN`.
+- **Views:** named CTEs, `CASE`, null checks, `IN` lists, `DISTINCT`, aliases, `INNER JOIN`/`LEFT JOIN` and grouping.
+- **Procedures:**
+  - `OUTPUT` parameters, local variables, `IF`/`WHILE` blocks and `RETURN;`.
+  - `INSERT`, `UPDATE` (including `UPDATE alias ... FROM ... INNER JOIN` with a CTE) and `DELETE`.
+  - Temporary tables, created with `CREATE TABLE #t` or `SELECT ... INTO #t`.
+  - `SELECT @v = ...` assignments, which keep T-SQL semantics: zero rows leave the variables unchanged and the last row wins.
+  - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.
+  - `CONVERT` and `OBJECT_ID('tempdb..#t')`.
+  - Calls to other Procedures with `EXEC ... OUTPUT`.
+  - `LOCAL` cursors with `FETCH NEXT` and `@@FETCH_STATUS`.
+  - `TRY`/`CATCH`.
+  - Ordered result queries.
+
+`SET NOCOUNT ON` and `SET XACT_ABORT ON` are ignored, and supported `THROW` statements become PostgreSQL exceptions.
+
+During migration, a source Procedure becomes one of two PostgreSQL objects:
+
+- **Result `SELECT`, no `OUTPUT` parameters:** a table-returning Function, provided it has one result shape and its result-column metadata can be determined. Call it with `SELECT`:
+
+  ```sql
+  SELECT * FROM "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31');
+  ```
+
+- **All other Procedures:** a PostgreSQL Procedure. `OUTPUT` parameters become `INOUT`. A result `SELECT` is returned in an `OUT "resultado" REFCURSOR`, which the caller reads in the same transaction (docs/adr/0003):
+
+  ```sql
+  BEGIN;
+  CALL "dbo"."usp_ProcessarFechamento"('2025-01-01', '2025-01-31', 'ana', NULL, NULL, NULL, NULL, NULL);
+  FETCH ALL FROM "resultado";
+  COMMIT;
+  ```
+
+`BEGIN TRY` with `BEGIN TRANSACTION ... COMMIT` and a `BEGIN CATCH` that starts with `ROLLBACK` becomes a PL/pgSQL `EXCEPTION` block. The converted Procedure does not commit by itself: its changes are committed by the caller's transaction (docs/adr/0002). An argument passed to `EXEC` without `OUTPUT` is copied first, so the called Procedure cannot change the caller's variable.
 
 Procedures with multiple sequential result sets cannot be represented as one PostgreSQL table-returning Function and are rejected with an explicit conversion error. Mutually exclusive result queries must have compatible output columns.
 

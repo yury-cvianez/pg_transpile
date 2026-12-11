@@ -26,6 +26,16 @@ Cada conversão deve preservar o comportamento observável do Objeto de origem. 
 - `@@ROWCOUNT` só é aceito em `SET` ou na condição de um `IF`, e só logo após `INSERT`, `UPDATE`, `DELETE` ou `SELECT` de atribuição no mesmo bloco. Qualquer outra posição é rejeitada, porque no T-SQL quase todo comando altera esse valor.
 - O corpo PL/pgSQL gerado usa `#variable_conflict use_column`. Toda variável é renderizada qualificada, então um nome sem qualificação numa consulta é sempre coluna.
 
+- `TRY/CATCH` com transação explícita vira bloco `EXCEPTION` (ADR 0002).
+- Procedure com `OUTPUT` e `SELECT` de resultado continua Procedure, com `OUT "resultado" REFCURSOR` (ADR 0003).
+- Um argumento-variável sem `OUTPUT` no `EXEC` é passado por uma cópia oculta. No PostgreSQL, o `CALL` escreve os valores `INOUT` de volta em qualquer variável.
+
+## Estado
+
+Todas as construções da tabela são suportadas, e as três Procedures convertem (tickets 01 a 06 resolvidos). Os testes ficam em `tests/test_procedure_statements.py` e em `tests/test_fechamento_procedures.py`, com os fontes de origem em `tests/fixtures/`.
+
+No destino, `LotesFechamento.DataFinalizacao` e `FechamentoPedidos.RankingLote` são `NOT NULL` sem valor padrão, mas na origem aceitam NULL. Por isso, a `usp_ProcessarFechamento` convertida falha ao executar até o DDL das tabelas ser corrigido. O problema está nas tabelas, não no transpilador.
+
 ## Fora do escopo
 
 - Execução automática dos objetos convertidos para comparar resultados.

@@ -8,7 +8,7 @@ from typing import ContextManager, Protocol, Sequence
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
 from .sql import ast
-from .sql.converter import postgres_data_type, procedure_returns_rows
+from .sql.converter import postgres_data_type, procedure_converts_to_function
 from .sql.parser import parse
 from .transpiler import transpile_sql
 
@@ -168,7 +168,7 @@ def _migrate_objects(
                     postgres_data_type(parameter.data_type, definition)
                     for parameter in parsed.parameters
                 )
-                if procedure_returns_rows(parsed):
+                if procedure_converts_to_function(parsed):
                     target_kind = ObjectKind.FUNCTION
             if _object_exists(
                 target,

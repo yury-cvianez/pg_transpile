@@ -20,7 +20,12 @@ class Parser:
         self.tokens = tokenize(source)
         self.index = 0
         self._inside_procedure = False
-        self._row_count_readable = False
+        # Statement right before the expression being parsed, when that
+        # expression may read its effects (@@ROWCOUNT, SCOPE_IDENTITY()).
+        self._effects_source: ast.Statement | None = None
+        self._cursors: dict[str, ast.DeclareCursor] = {}
+        self._fetch_seen = False
+        self._catch_depth = 0
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -50,10 +55,7 @@ class Parser:
         self._validate_parameters(parameters)
         for parameter in parameters:
             if parameter.output:
-                self._fail(
-                    "Parâmetro OUTPUT em Function não é suportado",
-                    Token(TokenKind.PARAMETER, parameter.name, parameter.position, parameter.position),
-                )
+                self._fail_at("Parâmetro OUTPUT em Function não é suportado", parameter.position)
         self._expect("RETURNS")
         return_type = self._parse_data_type()
         self._expect("AS")
@@ -72,17 +74,70 @@ class Parser:
     def _parse_block(self) -> list[ast.Statement]:
         """Parse statements up to END, each knowing the statement before it."""
         statements: list[ast.Statement] = []
-        while self._current().text.upper() != "END":
+        while True:
+            while self._match(";"):  # empty statement, as in ";WITH"
+                pass
+            if self._current().text.upper() == "END":
+                return statements
             statements.append(self._parse_statement(statements[-1] if statements else None))
-        return statements
 
     def _parse_statement(self, preceding: ast.Statement | None = None) -> ast.Statement:
         keyword = self._current().text.upper()
-        row_count_readable = isinstance(preceding, ast.ROW_AFFECTING_STATEMENTS)
         if keyword in {"INSERT", "UPDATE", "DELETE"} and not self._inside_procedure:
             self._fail("DML em Function não é suportado")
+        if keyword == "BEGIN" and self._peek(1).text.upper() == "TRY":
+            return self._parse_try_catch()
+        if keyword == "BEGIN" and self._peek(1).text.upper() in {"TRAN", "TRANSACTION"}:
+            token = self._advance()
+            self._advance()
+            self._match(";")
+            return ast.BeginTransaction(token.start)
+        if self._match("COMMIT"):
+            token = self._previous()
+            self._match("TRAN") or self._match("TRANSACTION")
+            self._match(";")
+            return ast.CommitTransaction(token.start)
+        if (
+            keyword == "IF"
+            and self._peek(1).kind is TokenKind.GLOBAL_VARIABLE
+            and self._peek(1).text.upper() == "TRANCOUNT"
+            and self._peek(2).text == ">"
+            and self._peek(3).text == "0"
+            and self._peek(4).text.upper() == "ROLLBACK"
+        ):
+            for _ in range(4):
+                self._advance()
+            keyword = "ROLLBACK"
+        if self._match("ROLLBACK"):
+            token = self._previous()
+            self._match("TRAN") or self._match("TRANSACTION")
+            self._match(";")
+            return ast.RollbackTransaction(token.start)
         if self._match("DECLARE"):
+            if self._current().kind is not TokenKind.PARAMETER and self._peek(1).text.upper() == "CURSOR":
+                return self._parse_declare_cursor()
             return ast.Declaration(self._parse_declaration_variables())
+        if self._match("OPEN"):
+            declared = self._declared_cursor()
+            if not (
+                isinstance(preceding, ast.DeclareCursor)
+                and preceding.name.casefold() == declared.name.casefold()
+            ):
+                # T-SQL fixes the cursor query when it is declared; opening it
+                # right away keeps the variable values PostgreSQL will read.
+                self._fail("OPEN deve vir logo após DECLARE CURSOR do mesmo cursor", self._previous())
+            self._match(";")
+            return ast.OpenCursor(declared.name, declared.select)
+        if self._match("FETCH"):
+            return self._parse_fetch()
+        if self._match("CLOSE"):
+            declared = self._declared_cursor()
+            self._match(";")
+            return ast.CloseCursor(declared.name)
+        if self._match("DEALLOCATE"):
+            declared = self._declared_cursor()
+            self._match(";")
+            return ast.DeallocateCursor(declared.name)
         if self._match("RETURN"):
             if self._inside_procedure:
                 if not self._match(";") and self._current().text.upper() != "END":
@@ -97,14 +152,34 @@ class Parser:
                     self._fail("SET NOCOUNT exige ON ou OFF")
                 self._match(";")
                 return ast.NoOp()
+            if self._match("XACT_ABORT"):
+                # PostgreSQL always aborts the transaction on error (ADR 0002).
+                if self._match("OFF"):
+                    self._fail("SET XACT_ABORT OFF não é suportado", self._previous())
+                self._expect("ON")
+                self._match(";")
+                return ast.NoOp()
             target = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após SET")
             self._expect("=")
-            value = self._parse_row_count_reader(row_count_readable)
+            value = self._parse_effects_reader(preceding)
             self._expect(";")
             return ast.Assignment(ast.ParameterReference(target.text, target.start), value)
         if self._match("IF"):
-            return self._parse_conditional(row_count_readable)
+            return self._parse_conditional(preceding)
+        if self._match("EXEC") or self._match("EXECUTE"):
+            return self._parse_execute()
+        if self._match("WHILE"):
+            start = self._previous()
+            condition = self._parse_expression()
+            statements = self._parse_statement_body()
+            if self._contains_statement(statements, ast.Query):
+                self._fail_at("SELECT de resultado dentro de WHILE não é suportado", start.start)
+            return ast.While(condition, statements)
         if self._match("THROW"):
+            if self._match(";"):
+                if not self._catch_depth:
+                    self._fail("THROW sem argumentos só é suportado em BEGIN CATCH", self._previous())
+                return ast.Rethrow()
             error_number = self._expect_kind(
                 TokenKind.NUMBER, "THROW exige número de erro constante suportado"
             )
@@ -163,15 +238,25 @@ class Parser:
                 if reference is not None:
                     # T-SQL applies each assignment per row, left to right; the
                     # single-pass PostgreSQL query would read the old value.
-                    self._fail(
+                    self._fail_at(
                         f"SELECT de atribuição que lê a própria variável @{reference.name} "
                         "não é suportado",
-                        Token(TokenKind.PARAMETER, reference.name, reference.position, reference.position),
+                        reference.position,
                     )
             return ast.SelectAssignment(tuple(targets), query)
-        if self._current().text.upper() in {"SELECT", "WITH"}:
-            query = self._parse_select(allow_order_by=True)
+        ctes: list[ast.CommonTableExpression] = []
+        if self._match("WITH"):
+            ctes = self._parse_ctes(allow_order_by=True)
+            if self._match("UPDATE"):
+                return self._parse_update(tuple(ctes))
+            if self._current().text.upper() != "SELECT":
+                self._fail("WITH só é suportado antes de SELECT ou UPDATE")
+        if self._current().text.upper() == "SELECT":
+            into: list[ast.Identifier] = []
+            query = self._parse_select(allow_order_by=True, into_targets=into, ctes=ctes)
             self._expect(";")
+            if into:
+                return ast.CreateTempTableAs(into[0], query)
             return ast.Query(query)
         if self._match("INSERT"):
             self._expect("INTO")
@@ -192,18 +277,7 @@ class Parser:
                 self._fail("INSERT e SELECT devem ter a mesma quantidade de colunas")
             return ast.Insert(table, columns, values, query)
         if self._match("UPDATE"):
-            table = self._parse_identifier()
-            self._expect("SET")
-            assignments = []
-            while True:
-                column = self._parse_identifier()
-                self._expect("=")
-                assignments.append((column, self._parse_expression()))
-                if not self._match(","):
-                    break
-            predicate = self._parse_expression() if self._match("WHERE") else None
-            self._expect(";")
-            return ast.Update(table, tuple(assignments), predicate)
+            return self._parse_update(())
         if self._match("DELETE"):
             self._expect("FROM")
             table = self._parse_identifier()
@@ -212,16 +286,196 @@ class Parser:
             return ast.Delete(table, predicate)
         self._fail("Comando ainda não é suportado")
 
-    def _parse_row_count_reader(self, row_count_readable: bool) -> ast.Expression:
-        """Parse an expression that may read @@ROWCOUNT of the preceding statement."""
-        self._row_count_readable = row_count_readable
+    def _parse_try_catch(self) -> ast.TryCatch:
+        """BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH (ADR 0002)."""
+        start = self._expect("BEGIN")
+        self._expect("TRY")
+        try_statements = self._parse_block()
+        self._expect("END")
+        self._expect("TRY")
+        self._expect("BEGIN")
+        self._expect("CATCH")
+        self._catch_depth += 1
+        catch_statements = self._parse_block()
+        self._catch_depth -= 1
+        self._expect("END")
+        self._expect("CATCH")
+        self._match(";")
+
+        if self._contains_statement(try_statements, ast.TryCatch):
+            self._fail_at("BEGIN TRY aninhado não é suportado", start.start)
+        transactional = bool(try_statements) and isinstance(
+            try_statements[0], ast.BeginTransaction
+        )
+        if transactional:
+            body = try_statements[1:]
+            commits = [
+                index
+                for index, statement in enumerate(body)
+                if isinstance(statement, ast.CommitTransaction)
+            ]
+            if len(commits) != 1:
+                self._fail_at(
+                    "BEGIN TRY com transação exige um COMMIT no nível do próprio TRY",
+                    try_statements[0].position,
+                )
+            # Work committed in SQL Server must not be undone by a later error.
+            if any(not isinstance(statement, (ast.Query, ast.NoOp)) for statement in body[commits[0] + 1 :]):
+                self._fail_at(
+                    "Após COMMIT, só SELECT de resultado é suportado no BEGIN TRY",
+                    body[commits[0]].position,
+                )
+            try_statements = body[: commits[0]] + body[commits[0] + 1 :]
+            if not catch_statements or not isinstance(
+                catch_statements[0], ast.RollbackTransaction
+            ):
+                self._fail_at(
+                    "BEGIN CATCH de transação deve começar com ROLLBACK", start.start
+                )
+            catch_statements = catch_statements[1:]
+        for statement in ast.all_statements((*try_statements, *catch_statements)):
+            if isinstance(statement, ast.TRANSACTION_STATEMENTS):
+                self._fail_transaction(statement)
+        if not transactional and self._contains_statement(
+            try_statements, ast.DATA_CHANGING_STATEMENTS
+        ):
+            # SQL Server keeps each statement that already ran; the exception
+            # block would undo them all.
+            self._fail_at(
+                "BEGIN TRY sem transação com alteração de dados não é suportado", start.start
+            )
+        if self._contains_statement(
+            catch_statements, (*ast.DATA_CHANGING_STATEMENTS, ast.Query)
+        ):
+            self._fail_at(
+                "Comando que altera dados ou retorna resultado em BEGIN CATCH não é suportado",
+                start.start,
+            )
+        return ast.TryCatch(tuple(try_statements), tuple(catch_statements))
+
+    def _fail_transaction(self, statement: ast.Statement) -> None:
+        self._fail_at(
+            "Controle de transação só é suportado no padrão BEGIN TRY/BEGIN TRANSACTION"
+            "/COMMIT com BEGIN CATCH/ROLLBACK (ADR 0002)",
+            statement.position,
+        )
+
+    def _parse_update(self, ctes: tuple[ast.CommonTableExpression, ...]) -> ast.Update:
+        target = self._parse_identifier()
+        self._expect("SET")
+        assignments = []
+        while True:
+            column = self._parse_identifier()
+            self._expect("=")
+            assignments.append((column, self._parse_expression()))
+            if not self._match(","):
+                break
+        source = None
+        joins: tuple[ast.Join, ...] = ()
+        target_names = {target.parts[-1].casefold(), ".".join(target.parts).casefold()}
+        if self._match("FROM"):
+            source, joins = self._parse_from_clause()
+            source_name = (source.alias or source.name.parts[-1]).casefold()
+            if len(target.parts) != 1 or target.parts[0].casefold() != source_name:
+                self._fail_at("UPDATE ... FROM exige que o alvo seja a primeira tabela do FROM", target.position)
+            if any(join.kind != "INNER" for join in joins):
+                self._fail_at("UPDATE ... FROM só suporta INNER JOIN", target.position)
+            target_names = {source_name}
+            if source.alias is None:
+                target_names.add(".".join(source.name.parts).casefold())
+        columns = []
+        for column, value in assignments:
+            if len(column.parts) > 1:
+                if ".".join(column.parts[:-1]).casefold() not in target_names:
+                    self._fail_at("Coluna de UPDATE qualificada por outra tabela", column.position)
+                column = ast.Identifier(column.parts[-1:], column.position)
+            columns.append((column, value))
+        predicate = self._parse_expression() if self._match("WHERE") else None
+        self._expect(";")
+        return ast.Update(
+            source.name if source else target, tuple(columns), predicate, source, joins, ctes
+        )
+
+    def _parse_declare_cursor(self) -> ast.DeclareCursor:
+        name = self._parse_identifier_part()
+        self._expect("CURSOR")
+        options = set()
+        while not self._match("FOR"):
+            option = self._advance()
+            if option.text.upper() not in {"LOCAL", "FORWARD_ONLY", "FAST_FORWARD", "READ_ONLY", "STATIC"}:
+                self._fail(f"Opção de cursor não suportada: {option.text.upper()}", option)
+            options.add(option.text.upper())
+        if "LOCAL" not in options:
+            self._fail("Cursor sem LOCAL não é suportado", name)
+        select = self._parse_select(allow_order_by=True)
+        if any(isinstance(item.expression, ast.Wildcard) for item in select.items):
+            self._fail("Cursor com SELECT * não é suportado", name)
+        self._expect(";")
+        declared = ast.DeclareCursor(name.text, select, name.start)
+        self._cursors[name.text.casefold()] = declared
+        return declared
+
+    def _declared_cursor(self) -> ast.DeclareCursor:
+        token = self._parse_identifier_part()
+        declared = self._cursors.get(token.text.casefold())
+        if declared is None:
+            self._fail(f"Cursor não declarado: {token.text}", token)
+        return declared
+
+    def _parse_fetch(self) -> ast.Fetch:
+        if self._current().text.upper() in {"PRIOR", "FIRST", "LAST", "ABSOLUTE", "RELATIVE"}:
+            self._fail("Somente FETCH NEXT é suportado")
+        self._match("NEXT")
+        self._match("FROM")
+        declared = self._declared_cursor()
+        self._expect("INTO")
+        targets = []
+        while True:
+            target = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após INTO")
+            targets.append(ast.ParameterReference(target.text, target.start))
+            if not self._match(","):
+                break
+        if len(targets) != len(declared.select.items):
+            self._fail("FETCH deve ter a mesma quantidade de variáveis e colunas do cursor", self._previous())
+        self._match(";")
+        self._fetch_seen = True
+        return ast.Fetch(declared.name, tuple(targets))
+
+    def _parse_execute(self) -> ast.Execute:
+        if self._current().kind is TokenKind.PARAMETER:
+            self._fail("EXEC com status de retorno não é suportado")
+        if self._current().text == "(":
+            self._fail("SQL dinâmico com EXEC não é suportado")
+        procedure = self._parse_identifier()
+        arguments: list[ast.ExecuteArgument] = []
+        while self._current().text not in {";", ""} and self._current().text.upper() != "END":
+            if arguments:
+                self._expect(",")
+            start = self._current()
+            name = None
+            if start.kind is TokenKind.PARAMETER and self._peek(1).text == "=":
+                name = self._advance().text
+                self._advance()
+            value = self._parse_expression()
+            output = self._parse_output_mode()
+            if output and not isinstance(value, ast.ParameterReference):
+                self._fail("Argumento OUTPUT exige uma variável", start)
+            if arguments and (name is None) != (arguments[0].name is None):
+                self._fail("EXEC não pode misturar argumentos nomeados e posicionais", start)
+            arguments.append(ast.ExecuteArgument(value, name, output))
+        self._match(";")
+        return ast.Execute(procedure, tuple(arguments))
+
+    def _parse_effects_reader(self, preceding: ast.Statement | None) -> ast.Expression:
+        """Parse an expression that may read effects of the preceding statement."""
+        self._effects_source = preceding
         try:
             return self._parse_expression()
         finally:
-            self._row_count_readable = False
+            self._effects_source = None
 
-    def _parse_conditional(self, row_count_readable: bool = False) -> ast.Conditional:
-        condition = self._parse_row_count_reader(row_count_readable)
+    def _parse_conditional(self, preceding: ast.Statement | None = None) -> ast.Conditional:
+        condition = self._parse_effects_reader(preceding)
         then_statements = self._parse_statement_body()
         else_statements = ()
         if self._match("ELSE"):
@@ -232,8 +486,11 @@ class Parser:
         return ast.Conditional(condition, then_statements, else_statements)
 
     def _parse_statement_body(self) -> tuple[ast.Statement, ...]:
-        if not self._match("BEGIN"):
+        if self._current().text.upper() != "BEGIN" or self._peek(1).text.upper() in {
+            "TRY", "TRAN", "TRANSACTION"
+        }:
             return (self._parse_statement(),)
+        self._expect("BEGIN")
         statements = self._parse_block()
         self._expect("END")
         self._match(";")
@@ -241,7 +498,11 @@ class Parser:
 
     def _parse_declarations(self) -> tuple[ast.LocalVariable, ...]:
         declarations = []
-        while self._match("DECLARE"):
+        while (
+            self._current().text.upper() == "DECLARE"
+            and self._peek(1).kind is TokenKind.PARAMETER
+        ):
+            self._advance()
             declarations.extend(self._parse_declaration_variables())
         return tuple(declarations)
 
@@ -263,19 +524,14 @@ class Parser:
         for statement in statements:
             if isinstance(statement, ast.Declaration):
                 declarations.extend(statement.variables)
-            elif isinstance(statement, ast.Conditional):
-                declarations.extend(self._statement_declarations(statement.then_statements))
-                declarations.extend(self._statement_declarations(statement.else_statements))
+            for block in ast.nested_blocks(statement):
+                declarations.extend(self._statement_declarations(block))
         return tuple(declarations)
 
-    def _contains_statement(self, statements, kind: type) -> bool:
+    def _contains_statement(self, statements, kind: type | tuple[type, ...]) -> bool:
         return any(
             isinstance(statement, kind)
-            or isinstance(statement, ast.Conditional)
-            and (
-                self._contains_statement(statement.then_statements, kind)
-                or self._contains_statement(statement.else_statements, kind)
-            )
+            or any(self._contains_statement(block, kind) for block in ast.nested_blocks(statement))
             for statement in statements
         )
 
@@ -296,6 +552,8 @@ class Parser:
             children = (expression.expression,)
         elif isinstance(expression, ast.FunctionCall):
             children = expression.arguments
+        elif isinstance(expression, ast.Cast):
+            children = (expression.expression,)
         elif isinstance(expression, ast.CaseExpression):
             children = (
                 expression.operand,
@@ -374,8 +632,11 @@ class Parser:
         statements = self._parse_block()
         self._expect("END")
         self._inside_procedure = False
+        for statement in ast.all_statements(statements):
+            if isinstance(statement, ast.TRANSACTION_STATEMENTS):
+                self._fail_transaction(statement)
         if self._contains_statement(statements, ast.Return) and self._contains_statement(
-            statements, ast.CreateTempTable
+            statements, (ast.CreateTempTable, ast.CreateTempTableAs)
         ):
             # T-SQL drops #tables when the Procedure exits; an early RETURN
             # would skip the explicit DROP in PostgreSQL.
@@ -538,26 +799,14 @@ class Parser:
         *,
         allow_order_by: bool = False,
         assignment_targets: list[ast.ParameterReference] | None = None,
+        into_targets: list[ast.Identifier] | None = None,
+        ctes: list[ast.CommonTableExpression] | None = None,
     ) -> ast.SelectStatement:
-        ctes = []
-        if self._match("WITH"):
-            while True:
-                name = self._parse_identifier()
-                if len(name.parts) != 1:
-                    self._fail("Nome de CTE deve ser não qualificado")
-                columns = (
-                    self._parse_identifier_list()
-                    if self._current().text == "("
-                    else ()
-                )
-                self._expect("AS")
-                self._expect("(")
-                query = self._parse_select(allow_order_by=allow_order_by)
-                self._expect(")")
-                ctes.append(ast.CommonTableExpression(name, query, columns))
-                if not self._match(","):
-                    break
+        ctes = list(ctes or ())
+        if not ctes and self._match("WITH"):
+            ctes = self._parse_ctes(allow_order_by)
         self._expect("SELECT")
+        distinct = self._match("DISTINCT")
         items = []
         while True:
             if assignment_targets is not None:
@@ -575,25 +824,22 @@ class Parser:
             items.append(ast.SelectItem(expression, alias))
             if not self._match(","):
                 break
+        if self._match("INTO"):
+            if into_targets is None or not self._inside_procedure:
+                self._fail("SELECT INTO só é suportado como comando de Procedure", self._previous())
+            table = self._parse_identifier()
+            if (
+                len(table.parts) != 1
+                or not table.parts[0].startswith("#")
+                or table.parts[0].startswith("##")
+            ):
+                self._fail("SELECT INTO só é suportado para tabela temporária", self._previous())
+            into_targets.append(table)
 
         source = None
-        joins = []
+        joins: tuple[ast.Join, ...] = ()
         if self._match("FROM"):
-            source = self._parse_table_reference()
-            while self._current().text.upper() in {"INNER", "LEFT", "JOIN"}:
-                if self._match("INNER"):
-                    kind = "INNER"
-                    self._expect("JOIN")
-                elif self._match("LEFT"):
-                    kind = "LEFT"
-                    self._match("OUTER")
-                    self._expect("JOIN")
-                else:
-                    self._expect("JOIN")
-                    self._fail("JOIN sem tipo explícito não é suportado")
-                table = self._parse_table_reference()
-                self._expect("ON")
-                joins.append(ast.Join(kind, table, self._parse_expression()))
+            source, joins = self._parse_from_clause()
         predicate = None
         if self._match("WHERE"):
             predicate = self._parse_expression()
@@ -622,8 +868,42 @@ class Parser:
                     break
             order_by = tuple(ordering)
         return ast.SelectStatement(
-            tuple(items), source, tuple(joins), predicate, group_by, order_by, tuple(ctes)
+            tuple(items), source, tuple(joins), predicate, group_by, order_by, tuple(ctes), distinct
         )
+
+    def _parse_ctes(self, allow_order_by: bool) -> list[ast.CommonTableExpression]:
+        ctes = []
+        while True:
+            name = self._parse_identifier()
+            if len(name.parts) != 1:
+                self._fail("Nome de CTE deve ser não qualificado")
+            columns = self._parse_identifier_list() if self._current().text == "(" else ()
+            self._expect("AS")
+            self._expect("(")
+            query = self._parse_select(allow_order_by=allow_order_by)
+            self._expect(")")
+            ctes.append(ast.CommonTableExpression(name, query, columns))
+            if not self._match(","):
+                return ctes
+
+    def _parse_from_clause(self) -> tuple[ast.TableReference, tuple[ast.Join, ...]]:
+        source = self._parse_table_reference()
+        joins = []
+        while self._current().text.upper() in {"INNER", "LEFT", "JOIN"}:
+            if self._match("INNER"):
+                kind = "INNER"
+                self._expect("JOIN")
+            elif self._match("LEFT"):
+                kind = "LEFT"
+                self._match("OUTER")
+                self._expect("JOIN")
+            else:
+                self._expect("JOIN")
+                self._fail("JOIN sem tipo explícito não é suportado")
+            table = self._parse_table_reference()
+            self._expect("ON")
+            joins.append(ast.Join(kind, table, self._parse_expression()))
+        return source, tuple(joins)
 
     def _parse_table_reference(self) -> ast.TableReference:
         name = self._parse_identifier()
@@ -687,10 +967,17 @@ class Parser:
         if token.kind is TokenKind.PARAMETER:
             self._advance()
             return ast.ParameterReference(token.text, token.start)
+        if token.kind is TokenKind.GLOBAL_VARIABLE and upper == "FETCH_STATUS":
+            if not self._fetch_seen:
+                self._fail("@@FETCH_STATUS só é suportado após FETCH", token)
+            self._advance()
+            return ast.FetchStatus(token.start)
+        if token.kind is TokenKind.GLOBAL_VARIABLE and upper == "TRANCOUNT":
+            self._fail("@@TRANCOUNT só é suportado em IF @@TRANCOUNT > 0 ROLLBACK", token)
         if token.kind is TokenKind.GLOBAL_VARIABLE:
             if upper != "ROWCOUNT":
                 self._fail(f"Variável global @@{token.text} não é suportada", token)
-            if not self._row_count_readable:
+            if not isinstance(self._effects_source, ast.ROW_AFFECTING_STATEMENTS):
                 self._fail(
                     "@@ROWCOUNT só é suportado em SET ou IF logo após "
                     "INSERT, UPDATE, DELETE ou SELECT de atribuição",
@@ -707,6 +994,11 @@ class Parser:
             return expression
         if self._match("*"):
             return ast.Wildcard()
+        if token.kind is not TokenKind.QUOTED_IDENTIFIER and self._peek(1).text == "(":
+            if upper == "CONVERT":
+                return self._parse_convert()
+            if upper == "SCOPE_IDENTITY":
+                return self._parse_scope_identity()
         if token.kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER} or (
             token.kind is TokenKind.KEYWORD and upper not in _STRUCTURAL_KEYWORDS
         ):
@@ -728,6 +1020,29 @@ class Parser:
                 return ast.FunctionCall(name, tuple(arguments), token.start, window_order)
             return name
         self._fail("Expressão não suportada", token)
+
+    def _parse_convert(self) -> ast.Cast:
+        self._advance()
+        self._expect("(")
+        data_type = self._parse_data_type()
+        self._expect(",")
+        expression = self._parse_expression()
+        if self._current().text == ",":
+            self._fail("CONVERT com estilo não é suportado")
+        self._expect(")")
+        return ast.Cast(expression, data_type)
+
+    def _parse_scope_identity(self) -> ast.ScopeIdentity:
+        token = self._advance()
+        self._expect("(")
+        self._expect(")")
+        preceding = self._effects_source
+        if not isinstance(preceding, ast.Insert) or preceding.query is not None:
+            self._fail(
+                "SCOPE_IDENTITY() só é suportado em SET ou IF logo após INSERT ... VALUES",
+                token,
+            )
+        return ast.ScopeIdentity(preceding.table, token.start)
 
     def _parse_window_order(self) -> tuple[ast.OrderByItem, ...]:
         self._expect("(")
@@ -812,7 +1127,10 @@ class Parser:
 
     def _fail(self, message: str, token: Token | None = None) -> None:
         current = token or self._current()
-        raise TranspileError(message, self.source, current.start)
+        self._fail_at(message, current.start)
+
+    def _fail_at(self, message: str, position: int) -> None:
+        raise TranspileError(message, self.source, position)
 
 
 def parse(source: str) -> ast.Definition:
