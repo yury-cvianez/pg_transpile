@@ -36,6 +36,7 @@ class Parameter:
     name: str
     data_type: DataType
     position: int = 0
+    output: bool = False
 
 
 @dataclass(frozen=True)
@@ -63,6 +64,13 @@ class ParameterReference:
 
 
 @dataclass(frozen=True)
+class RowCount:
+    """T-SQL @@ROWCOUNT, read right after a statement that affects rows."""
+
+    position: int = 0
+
+
+@dataclass(frozen=True)
 class UnaryExpression:
     operator: str
     operand: Expression
@@ -80,6 +88,13 @@ class BetweenExpression:
     expression: Expression
     lower: Expression
     upper: Expression
+
+
+@dataclass(frozen=True)
+class InExpression:
+    expression: Expression
+    values: tuple[Expression, ...]
+    negated: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,9 +133,11 @@ Expression = (
     Literal
     | Identifier
     | ParameterReference
+    | RowCount
     | UnaryExpression
     | BinaryExpression
     | BetweenExpression
+    | InExpression
     | FunctionCall
     | IsNull
     | CaseExpression
@@ -190,6 +207,8 @@ class Conditional:
 
 @dataclass(frozen=True)
 class Return:
+    """RETURN; value is None only for a bare RETURN in a Procedure."""
+
     value: Expression
 
 
@@ -254,10 +273,20 @@ class Query:
     select: SelectStatement
 
 
+@dataclass(frozen=True)
+class SelectAssignment:
+    """SELECT @a = x, @b = y FROM ...; targets[i] receives select.items[i]."""
+
+    targets: tuple[ParameterReference, ...]
+    select: SelectStatement
+
+
 Statement = (
     Assignment | Conditional | Return | Declaration | NoOp | Throw | CreateTempTable
-    | DropTable | Insert | Update | Delete | Query
+    | DropTable | Insert | Update | Delete | Query | SelectAssignment
 )
+
+ROW_AFFECTING_STATEMENTS = (Insert, Update, Delete, SelectAssignment)
 
 
 @dataclass(frozen=True)

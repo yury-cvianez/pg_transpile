@@ -20,6 +20,7 @@ class Parser:
         self.tokens = tokenize(source)
         self.index = 0
         self._inside_procedure = False
+        self._row_count_readable = False
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -47,14 +48,18 @@ class Parser:
         name = self._parse_identifier()
         parameters = self._parse_parameters(required=True)
         self._validate_parameters(parameters)
+        for parameter in parameters:
+            if parameter.output:
+                self._fail(
+                    "Parâmetro OUTPUT em Function não é suportado",
+                    Token(TokenKind.PARAMETER, parameter.name, parameter.position, parameter.position),
+                )
         self._expect("RETURNS")
         return_type = self._parse_data_type()
         self._expect("AS")
         self._expect("BEGIN")
         declarations = list(self._parse_declarations())
-        statements = []
-        while self._current().text.upper() != "END":
-            statements.append(self._parse_statement())
+        statements = self._parse_block()
         self._expect("END")
         declarations.extend(self._statement_declarations(statements))
         self._validate_declarations(parameters, tuple(declarations))
@@ -64,15 +69,25 @@ class Parser:
             name, parameters, return_type, tuple(declarations), tuple(statements)
         )
 
-    def _parse_statement(self) -> ast.Statement:
+    def _parse_block(self) -> list[ast.Statement]:
+        """Parse statements up to END, each knowing the statement before it."""
+        statements: list[ast.Statement] = []
+        while self._current().text.upper() != "END":
+            statements.append(self._parse_statement(statements[-1] if statements else None))
+        return statements
+
+    def _parse_statement(self, preceding: ast.Statement | None = None) -> ast.Statement:
         keyword = self._current().text.upper()
-        if keyword == "RETURN" and self._inside_procedure:
-            self._fail("RETURN em Procedure não é suportado")
+        row_count_readable = isinstance(preceding, ast.ROW_AFFECTING_STATEMENTS)
         if keyword in {"INSERT", "UPDATE", "DELETE"} and not self._inside_procedure:
             self._fail("DML em Function não é suportado")
         if self._match("DECLARE"):
             return ast.Declaration(self._parse_declaration_variables())
         if self._match("RETURN"):
+            if self._inside_procedure:
+                if not self._match(";") and self._current().text.upper() != "END":
+                    self._fail("RETURN com valor em Procedure não é suportado")
+                return ast.Return(None)
             value = self._parse_expression()
             self._match(";")
             return ast.Return(value)
@@ -84,11 +99,11 @@ class Parser:
                 return ast.NoOp()
             target = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após SET")
             self._expect("=")
-            value = self._parse_expression()
+            value = self._parse_row_count_reader(row_count_readable)
             self._expect(";")
             return ast.Assignment(ast.ParameterReference(target.text, target.start), value)
         if self._match("IF"):
-            return self._parse_conditional()
+            return self._parse_conditional(row_count_readable)
         if self._match("THROW"):
             error_number = self._expect_kind(
                 TokenKind.NUMBER, "THROW exige número de erro constante suportado"
@@ -134,6 +149,26 @@ class Parser:
             table = self._parse_identifier()
             self._expect(";")
             return ast.DropTable(table)
+        if (
+            keyword == "SELECT"
+            and self._peek(1).kind is TokenKind.PARAMETER
+            and self._peek(2).text == "="
+        ):
+            targets: list[ast.ParameterReference] = []
+            query = self._parse_select(allow_order_by=True, assignment_targets=targets)
+            self._expect(";")
+            target_names = {target.name.casefold() for target in targets}
+            for item in query.items:
+                reference = self._find_parameter_reference(item.expression, target_names)
+                if reference is not None:
+                    # T-SQL applies each assignment per row, left to right; the
+                    # single-pass PostgreSQL query would read the old value.
+                    self._fail(
+                        f"SELECT de atribuição que lê a própria variável @{reference.name} "
+                        "não é suportado",
+                        Token(TokenKind.PARAMETER, reference.name, reference.position, reference.position),
+                    )
+            return ast.SelectAssignment(tuple(targets), query)
         if self._current().text.upper() in {"SELECT", "WITH"}:
             query = self._parse_select(allow_order_by=True)
             self._expect(";")
@@ -177,8 +212,16 @@ class Parser:
             return ast.Delete(table, predicate)
         self._fail("Comando ainda não é suportado")
 
-    def _parse_conditional(self) -> ast.Conditional:
-        condition = self._parse_expression()
+    def _parse_row_count_reader(self, row_count_readable: bool) -> ast.Expression:
+        """Parse an expression that may read @@ROWCOUNT of the preceding statement."""
+        self._row_count_readable = row_count_readable
+        try:
+            return self._parse_expression()
+        finally:
+            self._row_count_readable = False
+
+    def _parse_conditional(self, row_count_readable: bool = False) -> ast.Conditional:
+        condition = self._parse_row_count_reader(row_count_readable)
         then_statements = self._parse_statement_body()
         else_statements = ()
         if self._match("ELSE"):
@@ -191,9 +234,7 @@ class Parser:
     def _parse_statement_body(self) -> tuple[ast.Statement, ...]:
         if not self._match("BEGIN"):
             return (self._parse_statement(),)
-        statements = []
-        while self._current().text.upper() != "END":
-            statements.append(self._parse_statement())
+        statements = self._parse_block()
         self._expect("END")
         self._match(";")
         return tuple(statements)
@@ -226,6 +267,48 @@ class Parser:
                 declarations.extend(self._statement_declarations(statement.then_statements))
                 declarations.extend(self._statement_declarations(statement.else_statements))
         return tuple(declarations)
+
+    def _contains_statement(self, statements, kind: type) -> bool:
+        return any(
+            isinstance(statement, kind)
+            or isinstance(statement, ast.Conditional)
+            and (
+                self._contains_statement(statement.then_statements, kind)
+                or self._contains_statement(statement.else_statements, kind)
+            )
+            for statement in statements
+        )
+
+    def _find_parameter_reference(
+        self, expression: ast.Expression, names: set[str]
+    ) -> ast.ParameterReference | None:
+        if isinstance(expression, ast.ParameterReference):
+            return expression if expression.name.casefold() in names else None
+        if isinstance(expression, ast.UnaryExpression):
+            children = (expression.operand,)
+        elif isinstance(expression, ast.BinaryExpression):
+            children = (expression.left, expression.right)
+        elif isinstance(expression, ast.BetweenExpression):
+            children = (expression.expression, expression.lower, expression.upper)
+        elif isinstance(expression, ast.InExpression):
+            children = (expression.expression, *expression.values)
+        elif isinstance(expression, ast.IsNull):
+            children = (expression.expression,)
+        elif isinstance(expression, ast.FunctionCall):
+            children = expression.arguments
+        elif isinstance(expression, ast.CaseExpression):
+            children = (
+                expression.operand,
+                *(part for branch in expression.branches for part in branch),
+                expression.else_expression,
+            )
+        else:
+            children = ()
+        for child in children:
+            found = self._find_parameter_reference(child, names)
+            if found is not None:
+                return found
+        return None
 
     def _validate_declarations(
         self,
@@ -288,11 +371,15 @@ class Parser:
         self._expect("BEGIN")
         declarations = list(self._parse_declarations())
         self._inside_procedure = True
-        statements = []
-        while self._current().text.upper() != "END":
-            statements.append(self._parse_statement())
+        statements = self._parse_block()
         self._expect("END")
         self._inside_procedure = False
+        if self._contains_statement(statements, ast.Return) and self._contains_statement(
+            statements, ast.CreateTempTable
+        ):
+            # T-SQL drops #tables when the Procedure exits; an early RETURN
+            # would skip the explicit DROP in PostgreSQL.
+            self._fail("RETURN em Procedure que cria tabela temporária não é suportado")
         declarations.extend(self._statement_declarations(statements))
         self._validate_declarations(parameters, tuple(declarations))
         return ast.ProcedureDefinition(name, parameters, tuple(declarations), tuple(statements))
@@ -363,6 +450,10 @@ class Parser:
             self._validate_expression_qualifiers(expression.upper, qualifiers)
         elif isinstance(expression, ast.IsNull):
             self._validate_expression_qualifiers(expression.expression, qualifiers)
+        elif isinstance(expression, ast.InExpression):
+            self._validate_expression_qualifiers(expression.expression, qualifiers)
+            for value in expression.values:
+                self._validate_expression_qualifiers(value, qualifiers)
         elif isinstance(expression, ast.CaseExpression):
             if expression.operand is not None:
                 self._validate_expression_qualifiers(expression.operand, qualifiers)
@@ -386,7 +477,10 @@ class Parser:
             parameters = []
             while self._current().kind is TokenKind.PARAMETER:
                 token = self._advance()
-                parameters.append(ast.Parameter(token.text, self._parse_data_type(), token.start))
+                data_type = self._parse_data_type()
+                parameters.append(
+                    ast.Parameter(token.text, data_type, token.start, self._parse_output_mode())
+                )
                 if not self._match(","):
                     break
             return tuple(parameters)
@@ -395,11 +489,16 @@ class Parser:
             while True:
                 token = self._expect_kind(TokenKind.PARAMETER, "Esperado parâmetro T-SQL")
                 data_type = self._parse_data_type()
-                parameters.append(ast.Parameter(token.text, data_type, token.start))
+                parameters.append(
+                    ast.Parameter(token.text, data_type, token.start, self._parse_output_mode())
+                )
                 if self._match(")"):
                     break
                 self._expect(",")
         return tuple(parameters)
+
+    def _parse_output_mode(self) -> bool:
+        return self._match("OUTPUT") or self._match("OUT")
 
     def _validate_parameters(self, parameters: tuple[ast.Parameter, ...]) -> None:
         seen: set[str] = set()
@@ -434,7 +533,12 @@ class Parser:
                 self._expect(",")
         return ast.DataType(token.text.upper(), tuple(arguments), token.start)
 
-    def _parse_select(self, *, allow_order_by: bool = False) -> ast.SelectStatement:
+    def _parse_select(
+        self,
+        *,
+        allow_order_by: bool = False,
+        assignment_targets: list[ast.ParameterReference] | None = None,
+    ) -> ast.SelectStatement:
         ctes = []
         if self._match("WITH"):
             while True:
@@ -456,6 +560,14 @@ class Parser:
         self._expect("SELECT")
         items = []
         while True:
+            if assignment_targets is not None:
+                if not (
+                    self._current().kind is TokenKind.PARAMETER and self._peek(1).text == "="
+                ):
+                    self._fail("SELECT não pode misturar atribuição de variáveis e retorno de dados")
+                target = self._advance()
+                self._expect("=")
+                assignment_targets.append(ast.ParameterReference(target.text, target.start))
             expression = self._parse_expression()
             alias = None
             if self._match("AS"):
@@ -533,6 +645,15 @@ class Parser:
                 upper = self._parse_expression(4)
                 left = ast.BetweenExpression(left, lower, upper)
                 continue
+            if (
+                operator == "IN" or operator == "NOT" and self._peek(1).text.upper() == "IN"
+            ) and 3 >= minimum_precedence:
+                negated = self._match("NOT")
+                self._expect("IN")
+                if self._peek(1).text.upper() in {"SELECT", "WITH"}:
+                    self._fail("IN com subconsulta não é suportado")
+                left = ast.InExpression(left, self._parse_expression_list(), negated)
+                continue
             if operator == "IS" and 3 >= minimum_precedence:
                 self._advance()
                 negated = self._match("NOT")
@@ -566,6 +687,17 @@ class Parser:
         if token.kind is TokenKind.PARAMETER:
             self._advance()
             return ast.ParameterReference(token.text, token.start)
+        if token.kind is TokenKind.GLOBAL_VARIABLE:
+            if upper != "ROWCOUNT":
+                self._fail(f"Variável global @@{token.text} não é suportada", token)
+            if not self._row_count_readable:
+                self._fail(
+                    "@@ROWCOUNT só é suportado em SET ou IF logo após "
+                    "INSERT, UPDATE, DELETE ou SELECT de atribuição",
+                    token,
+                )
+            self._advance()
+            return ast.RowCount(token.start)
         if upper == "NULL":
             self._advance()
             return ast.Literal(upper)
@@ -665,6 +797,9 @@ class Parser:
 
     def _current(self) -> Token:
         return self.tokens[self.index]
+
+    def _peek(self, offset: int) -> Token:
+        return self.tokens[min(self.index + offset, len(self.tokens) - 1)]
 
     def _previous(self) -> Token:
         return self.tokens[self.index - 1]

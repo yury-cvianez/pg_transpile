@@ -13,6 +13,7 @@ class TokenKind(Enum):
     IDENTIFIER = "identifier"
     QUOTED_IDENTIFIER = "quoted_identifier"
     PARAMETER = "parameter"
+    GLOBAL_VARIABLE = "global_variable"
     STRING = "string"
     NUMBER = "number"
     SYMBOL = "symbol"
@@ -105,14 +106,17 @@ def tokenize(source: str) -> tuple[Token, ...]:
 
         if char == "@":
             i += 1
+            kind = TokenKind.PARAMETER
             if i < len(source) and source[i] == "@":
-                raise TranspileError("Variáveis globais @@ não são suportadas", source, start)
+                kind = TokenKind.GLOBAL_VARIABLE
+                i += 1
+            name_start = i
             if i >= len(source) or not _parameter_start(source[i]):
                 raise TranspileError("Parâmetro T-SQL inválido", source, start)
             i += 1
             while i < len(source) and _identifier_continue(source[i]):
                 i += 1
-            tokens.append(Token(TokenKind.PARAMETER, source[start + 1 : i], start, i))
+            tokens.append(Token(kind, source[name_start:i], start, i))
             continue
 
         if char.isdigit():

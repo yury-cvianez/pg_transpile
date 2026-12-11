@@ -1,5 +1,6 @@
 """Render supported SQL syntax trees as PostgreSQL definitions."""
 
+import dataclasses
 import re
 
 from . import ast
@@ -65,6 +66,8 @@ _FUNCTION_NAMES = {
     "CHARINDEX": "strpos",
 }
 _LOCAL_VARIABLE_BLOCK = "__locals"
+_ROW_COUNT_VARIABLE = "__row_count"
+_ASSIGNMENT_ROW_VARIABLE = "__assignment_row"
 
 def _rewrite_charindex(args: list[str], source: str) -> str:
     if len(args) not in (2, 3):
@@ -107,23 +110,22 @@ def convert(
             local_variable_names = {
                 variable.name.casefold() for variable in definition.declarations
             }
-            body_lines = _declarations(definition.declarations, source)
-            if local_variable_names:
-                body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
+            body_lines = _routine_header(
+                definition.declarations, definition.statements, source
+            )
             body_lines.append("BEGIN")
-            for statement in definition.statements:
-                body_lines.extend(
-                    _statement(
-                        statement,
-                        source,
-                        variable_names,
-                        1,
-                        source_schema,
-                        target_schema,
-                        variable_qualifier=definition.name.parts[-1],
-                        local_variable_names=local_variable_names,
-                    )
+            body_lines.extend(
+                _statements(
+                    definition.statements,
+                    source,
+                    variable_names,
+                    1,
+                    source_schema,
+                    target_schema,
+                    variable_qualifier=definition.name.parts[-1],
+                    local_variable_names=local_variable_names,
                 )
+            )
             body_lines.append("END;")
             body = "\n".join(body_lines)
             language = "plpgsql"
@@ -165,27 +167,26 @@ def convert(
         local_variable_names = {
             variable.name.casefold() for variable in definition.declarations
         }
-        body_lines = _declarations(definition.declarations, source)
-        if local_variable_names:
-            body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
+        body_lines = _routine_header(
+            definition.declarations, definition.statements, source
+        )
         body_lines.append("BEGIN")
         if definition.statements:
-            for statement in definition.statements:
-                body_lines.extend(
-                    _statement(
-                        statement,
-                        source,
-                        variable_names,
-                        1,
-                        source_schema,
-                        target_schema,
-                        procedure=True,
-                        variable_qualifier=definition.name.parts[-1],
-                        local_variable_names=local_variable_names,
-                        result_cursors=result_cursors,
-                        defer_temp_cleanup=bool(cursor_names),
-                    )
+            body_lines.extend(
+                _statements(
+                    definition.statements,
+                    source,
+                    variable_names,
+                    1,
+                    source_schema,
+                    target_schema,
+                    procedure=True,
+                    variable_qualifier=definition.name.parts[-1],
+                    local_variable_names=local_variable_names,
+                    result_cursors=result_cursors,
+                    defer_temp_cleanup=bool(cursor_names),
                 )
+            )
         else:
             body_lines.append("    NULL;")
         body_lines.append("END;")
@@ -216,6 +217,13 @@ def _procedure_as_function(
     queries = _procedure_result_queries(definition.statements)
     if not queries:
         raise TranspileError("Function de Procedure exige um SELECT de resultado", source, 0)
+    output = next((parameter for parameter in definition.parameters if parameter.output), None)
+    if output is not None:
+        raise TranspileError(
+            "Procedure com parâmetro OUTPUT e conjunto de resultados não é suportada",
+            source,
+            output.position,
+        )
 
     if result_metadata is not None:
         if not result_metadata or any(not type_name for _, type_name in result_metadata):
@@ -257,29 +265,26 @@ def _procedure_as_function(
     local_variable_names = {
         variable.name.casefold() for variable in definition.declarations
     }
-    body_lines = _declarations(
-        definition.declarations, source, parameter_renames
+    body_lines = _routine_header(
+        definition.declarations, definition.statements, source, parameter_renames
     )
-    if local_variable_names:
-        body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
     body_lines.append("BEGIN")
-    for statement in definition.statements:
-        body_lines.extend(
-            _statement(
-                statement,
-                source,
-                variable_names,
-                1,
-                source_schema,
-                target_schema,
-                procedure=True,
-                variable_qualifier=definition.name.parts[-1],
-                local_variable_names=local_variable_names,
-                function_result=True,
-                variable_renames=parameter_renames,
-                function_result_columns=columns,
-            )
+    body_lines.extend(
+        _statements(
+            definition.statements,
+            source,
+            variable_names,
+            1,
+            source_schema,
+            target_schema,
+            procedure=True,
+            variable_qualifier=definition.name.parts[-1],
+            local_variable_names=local_variable_names,
+            function_result=True,
+            variable_renames=parameter_renames,
+            function_result_columns=columns,
         )
+    )
     body_lines.append("    RETURN;")
     body_lines.append("END;")
     body = "\n".join(body_lines)
@@ -290,6 +295,38 @@ def _procedure_as_function(
         "LANGUAGE plpgsql\n"
         f"AS {delimiter}\n{body}\n{delimiter};"
     )
+
+
+def _statements(
+    statements: tuple[ast.Statement, ...],
+    source: str,
+    variable_names: set[str],
+    indent: int,
+    source_schema: str | None = None,
+    target_schema: str | None = None,
+    **options,
+) -> list[str]:
+    """Render a block, capturing @@ROWCOUNT where the next statement reads it."""
+    row_count = _local(_ROW_COUNT_VARIABLE)
+    lines = []
+    for index, statement in enumerate(statements):
+        following = statements[index + 1] if index + 1 < len(statements) else None
+        capture = following is not None and _reads_row_count(following)
+        lines.extend(
+            _statement(
+                statement,
+                source,
+                variable_names,
+                indent,
+                source_schema,
+                target_schema,
+                capture_row_count=capture,
+                **options,
+            )
+        )
+        if capture and isinstance(statement, (ast.Insert, ast.Update, ast.Delete)):
+            lines.append(f"{'    ' * indent}GET DIAGNOSTICS {row_count} = ROW_COUNT;")
+    return lines
 
 
 def _statement(
@@ -308,6 +345,7 @@ def _statement(
     variable_renames: dict[str, str] | None = None,
     function_result_columns: tuple[tuple[str, str], ...] | None = None,
     local_variable_names: set[str] | None = None,
+    capture_row_count: bool = False,
 ) -> list[str]:
     pad = "    " * indent
 
@@ -329,9 +367,29 @@ def _statement(
             f"{render_expression(statement.value)};"
         ]
     if isinstance(statement, ast.Return):
+        if statement.value is None:
+            return [f"{pad}RETURN;"]
         if procedure:
             raise TranspileError("RETURN com valor em Procedure não é suportado", source, 0)
         return [f"{pad}RETURN {render_expression(statement.value)};"]
+    if isinstance(statement, ast.SelectAssignment):
+        return _select_assignment(
+            statement,
+            source,
+            pad,
+            render_expression,
+            capture_row_count,
+            lambda query: _select(
+                query,
+                source,
+                source_schema,
+                target_schema,
+                variable_names=variable_names,
+                variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
+            ),
+        )
     if isinstance(statement, ast.Declaration):
         return []
     if isinstance(statement, ast.NoOp):
@@ -413,10 +471,36 @@ def _statement(
         while True:
             condition = render_expression(branch.condition)
             lines.append(f"{pad}{'IF' if first else 'ELSIF'} {condition} THEN")
-            for child in branch.then_statements:
+            lines.extend(
+                _statements(
+                    branch.then_statements,
+                    source,
+                    variable_names,
+                    indent + 1,
+                    source_schema,
+                    target_schema,
+                    procedure=procedure,
+                    variable_qualifier=variable_qualifier,
+                    local_variable_names=local_variable_names,
+                    result_cursors=result_cursors,
+                    defer_temp_cleanup=defer_temp_cleanup,
+                    function_result=function_result,
+                    variable_renames=variable_renames,
+                    function_result_columns=function_result_columns,
+                )
+            )
+            first = False
+            if (
+                len(branch.else_statements) == 1
+                and isinstance(branch.else_statements[0], ast.Conditional)
+            ):
+                branch = branch.else_statements[0]
+                continue
+            if branch.else_statements:
+                lines.append(f"{pad}ELSE")
                 lines.extend(
-                    _statement(
-                        child,
+                    _statements(
+                        branch.else_statements,
                         source,
                         variable_names,
                         indent + 1,
@@ -432,34 +516,6 @@ def _statement(
                         function_result_columns=function_result_columns,
                     )
                 )
-            first = False
-            if (
-                len(branch.else_statements) == 1
-                and isinstance(branch.else_statements[0], ast.Conditional)
-            ):
-                branch = branch.else_statements[0]
-                continue
-            if branch.else_statements:
-                lines.append(f"{pad}ELSE")
-                for child in branch.else_statements:
-                    lines.extend(
-                        _statement(
-                            child,
-                            source,
-                            variable_names,
-                            indent + 1,
-                            source_schema,
-                            target_schema,
-                            procedure=procedure,
-                            variable_qualifier=variable_qualifier,
-                            local_variable_names=local_variable_names,
-                            result_cursors=result_cursors,
-                            defer_temp_cleanup=defer_temp_cleanup,
-                            function_result=function_result,
-                            variable_renames=variable_renames,
-                            function_result_columns=function_result_columns,
-                        )
-                    )
             break
         lines.append(f"{pad}END IF;")
         return lines
@@ -513,13 +569,129 @@ def _statement(
     raise TranspileError(f"Comando não suportado: {type(statement).__name__}", source, 0)
 
 
+def _select_assignment(
+    statement: ast.SelectAssignment,
+    source: str,
+    pad: str,
+    render_expression,
+    capture_row_count: bool,
+    render_select,
+) -> list[str]:
+    """Assign like T-SQL: the last row wins and zero rows keep the old values."""
+    row = _local(_ASSIGNMENT_ROW_VARIABLE)
+    row_count = _local(_ROW_COUNT_VARIABLE)
+    fields = tuple(f"__value_{index}" for index in range(1, len(statement.targets) + 1))
+    query = dataclasses.replace(
+        statement.select,
+        items=tuple(
+            ast.SelectItem(item.expression, field)
+            for item, field in zip(statement.select.items, fields)
+        ),
+    )
+    inner = pad + "    "
+    lines = [f"{pad}{row_count} := 0;"] if capture_row_count else []
+    lines.append(f"{pad}FOR {row} IN")
+    lines.append(inner + render_select(query).replace("\n", "\n" + inner))
+    lines.append(f"{pad}LOOP")
+    for target, field in zip(statement.targets, fields):
+        lines.append(f"{inner}{render_expression(target)} := {row}.{_quote(field)};")
+    if capture_row_count:
+        lines.append(f"{inner}{row_count} := {row_count} + 1;")
+    lines.append(f"{pad}END LOOP;")
+    return lines
+
+
+def _routine_header(
+    declarations: tuple[ast.LocalVariable, ...],
+    statements: tuple[ast.Statement, ...],
+    source: str,
+    name_overrides: dict[str, str] | None = None,
+) -> list[str]:
+    """Body start: conflict rule, block label and DECLARE section.
+
+    Every variable reference is rendered qualified, so an unqualified name inside
+    a query is always a column; use_column tells PL/pgSQL so.
+    """
+    hidden = []
+    if _any_statement(statements, lambda item: isinstance(item, ast.SelectAssignment)):
+        hidden.append((_ASSIGNMENT_ROW_VARIABLE, "RECORD"))
+    if _any_statement(statements, _reads_row_count):
+        hidden.append((_ROW_COUNT_VARIABLE, "INTEGER"))
+    for variable in declarations:
+        if variable.name.casefold() in {name for name, _ in hidden}:
+            raise TranspileError(
+                f"Nome de variável reservado pelo transpilador: @{variable.name}",
+                source,
+                variable.position,
+            )
+    lines = _declarations(declarations, source, name_overrides)
+    if hidden:
+        lines = lines or ["DECLARE"]
+        lines.extend(f"    {_quote(name)} {type_name};" for name, type_name in hidden)
+    if lines:
+        lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
+    return ["#variable_conflict use_column", *lines]
+
+
+def _local(name: str) -> str:
+    """Reference a variable declared in the routine's labelled block."""
+    return _quote(_LOCAL_VARIABLE_BLOCK) + "." + _quote(name)
+
+
+def _any_statement(statements: tuple[ast.Statement, ...], predicate) -> bool:
+    return any(
+        predicate(statement)
+        or isinstance(statement, ast.Conditional)
+        and (
+            _any_statement(statement.then_statements, predicate)
+            or _any_statement(statement.else_statements, predicate)
+        )
+        for statement in statements
+    )
+
+
+def _reads_row_count(statement: ast.Statement) -> bool:
+    if isinstance(statement, ast.Assignment):
+        return _contains_row_count(statement.value)
+    if isinstance(statement, ast.Conditional):
+        return _contains_row_count(statement.condition)
+    return False
+
+
+def _contains_row_count(expression: ast.Expression) -> bool:
+    if isinstance(expression, ast.RowCount):
+        return True
+    if isinstance(expression, ast.UnaryExpression):
+        children = (expression.operand,)
+    elif isinstance(expression, ast.BinaryExpression):
+        children = (expression.left, expression.right)
+    elif isinstance(expression, ast.BetweenExpression):
+        children = (expression.expression, expression.lower, expression.upper)
+    elif isinstance(expression, ast.InExpression):
+        children = (expression.expression, *expression.values)
+    elif isinstance(expression, ast.IsNull):
+        children = (expression.expression,)
+    elif isinstance(expression, ast.FunctionCall):
+        children = expression.arguments
+    elif isinstance(expression, ast.CaseExpression):
+        children = (
+            expression.operand,
+            *(part for branch in expression.branches for part in branch),
+            expression.else_expression,
+        )
+    else:
+        children = ()
+    return any(_contains_row_count(child) for child in children)
+
+
 def _parameter(
     parameter: ast.Parameter,
     source: str,
     name_overrides: dict[str, str] | None = None,
 ) -> str:
     name = (name_overrides or {}).get(parameter.name.casefold(), parameter.name)
-    return f"{_quote(name)} {_data_type(parameter.data_type, source)}"
+    mode = "INOUT " if parameter.output else ""
+    return f"{mode}{_quote(name)} {_data_type(parameter.data_type, source)}"
 
 
 def postgres_data_type(data_type: ast.DataType, source: str = "") -> str:
@@ -758,7 +930,7 @@ def _select(
 
 
 def _is_boolean_expression(expression: ast.Expression) -> bool:
-    if isinstance(expression, (ast.BetweenExpression, ast.IsNull)):
+    if isinstance(expression, (ast.BetweenExpression, ast.IsNull, ast.InExpression)):
         return True
     if isinstance(expression, ast.BinaryExpression):
         return expression.operator in {
@@ -818,6 +990,18 @@ def _expression(
         elif variable_qualifier is not None:
             rendered = _quote(variable_qualifier) + "." + rendered
         return rendered
+    if isinstance(expression, ast.RowCount):
+        return _local(_ROW_COUNT_VARIABLE)
+    if isinstance(expression, ast.InExpression):
+        rendered_values = ", ".join(
+            _expression(value, source, 0, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)
+            for value in expression.values
+        )
+        rendered = (
+            f"{_expression(expression.expression, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)} "
+            f"{'NOT ' if expression.negated else ''}IN ({rendered_values})"
+        )
+        return f"({rendered})" if minimum_precedence > 3 else rendered
     if isinstance(expression, ast.IsNull):
         operand = _expression(
             expression.expression,
@@ -1180,7 +1364,7 @@ def _infer_result_expression_type(
             return _infer_result_expression_type(
                 expression.arguments[0], columns, variables, source
             )
-    if isinstance(expression, (ast.BetweenExpression, ast.IsNull)):
+    if isinstance(expression, (ast.BetweenExpression, ast.IsNull, ast.InExpression)):
         return "SMALLINT"
     if isinstance(expression, ast.BinaryExpression):
         if expression.operator in {"=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR"}:

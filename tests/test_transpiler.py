@@ -85,6 +85,7 @@ END;"""
 RETURNS INTEGER
 LANGUAGE plpgsql
 AS $function$
+#variable_conflict use_column
 <<__locals>>
 DECLARE
     "result" INTEGER;
@@ -176,6 +177,7 @@ END;"""
             '''CREATE PROCEDURE "app"."UpdateCustomer"("id" INTEGER, "name" VARCHAR(40))
 LANGUAGE plpgsql
 AS $procedure$
+#variable_conflict use_column
 <<__locals>>
 DECLARE
     "audit_name" VARCHAR(40);
@@ -535,7 +537,7 @@ FROM "app"."Customer";''',
     def test_rejects_function_dml_and_procedure_value_return(self):
         with self.assertRaisesRegex(TranspileError, "DML em Function não é suportado"):
             transpile_sql("CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN DELETE FROM dbo.Item; RETURN 1; END")
-        with self.assertRaisesRegex(TranspileError, "RETURN em Procedure não é suportado"):
+        with self.assertRaisesRegex(TranspileError, "RETURN com valor em Procedure não é suportado"):
             transpile_sql("CREATE PROCEDURE dbo.p AS BEGIN RETURN 1; END")
 
     def test_rejects_function_without_a_return_on_every_path(self):
@@ -562,6 +564,7 @@ FROM "app"."Customer";''',
             '''CREATE PROCEDURE "dbo"."Refresh"()
 LANGUAGE plpgsql
 AS $procedure$
+#variable_conflict use_column
 BEGIN
     NULL;
 END;
