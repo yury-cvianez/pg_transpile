@@ -6,8 +6,8 @@ from .lexer import Token, TokenKind, tokenize
 
 
 _STRUCTURAL_KEYWORDS = {
-    "ALTER", "AS", "BEGIN", "CREATE", "END", "FROM", "FUNCTION", "NOT",
-    "NULL", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "VIEW", "WHERE",
+    "ALTER", "AS", "BEGIN", "CREATE", "DECLARE", "ELSE", "END", "FROM", "FUNCTION", "IF", "NOT",
+    "NULL", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "VIEW", "WHERE",
 }
 
 
@@ -46,11 +46,46 @@ class Parser:
         return_type = self._parse_data_type()
         self._expect("AS")
         self._expect("BEGIN")
-        self._expect("RETURN")
-        return_expression = self._parse_expression()
-        self._match(";")
+        declarations = []
+        while self._match("DECLARE"):
+            variable = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após DECLARE")
+            data_type = self._parse_data_type()
+            declarations.append(ast.Parameter(variable.text, data_type, variable.start))
+            self._expect(";")
+        self._validate_parameters((*parameters, *declarations))
+        statements = []
+        while self._current().text.upper() != "END":
+            statements.append(self._parse_function_statement())
         self._expect("END")
-        return ast.FunctionDefinition(name, parameters, return_type, return_expression)
+        if not statements or not isinstance(statements[-1], ast.Return):
+            self._fail("Function deve terminar com RETURN")
+        return ast.FunctionDefinition(name, parameters, return_type, tuple(declarations), tuple(statements))
+
+    def _parse_function_statement(self) -> ast.FunctionStatement:
+        if self._match("RETURN"):
+            value = self._parse_expression()
+            self._match(";")
+            return ast.Return(value)
+        if self._match("SET"):
+            target = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após SET")
+            self._expect("=")
+            value = self._parse_expression()
+            self._expect(";")
+            return ast.Assignment(ast.ParameterReference(target.text, target.start), value)
+        if self._match("IF"):
+            return self._parse_conditional()
+        self._fail("Comando de Function não suportado")
+
+    def _parse_conditional(self) -> ast.Conditional:
+        condition = self._parse_expression()
+        then_statements = (self._parse_function_statement(),)
+        else_statements = ()
+        if self._match("ELSE"):
+            if self._match("IF"):
+                else_statements = (self._parse_conditional(),)
+            else:
+                else_statements = (self._parse_function_statement(),)
+        return ast.Conditional(condition, then_statements, else_statements)
 
     def _parse_view(self) -> ast.ViewDefinition:
         name = self._parse_identifier()

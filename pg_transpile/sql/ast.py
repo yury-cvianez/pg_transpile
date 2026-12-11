@@ -109,7 +109,29 @@ class FunctionDefinition:
     name: Identifier
     parameters: tuple[Parameter, ...]
     return_type: DataType
-    return_expression: Expression
+    declarations: tuple[Parameter, ...]
+    statements: tuple[FunctionStatement, ...]
+
+
+@dataclass(frozen=True)
+class Assignment:
+    target: ParameterReference
+    value: Expression
+
+
+@dataclass(frozen=True)
+class Conditional:
+    condition: Expression
+    then_statements: tuple[FunctionStatement, ...]
+    else_statements: tuple[FunctionStatement, ...] = ()
+
+
+@dataclass(frozen=True)
+class Return:
+    value: Expression
+
+
+FunctionStatement = Assignment | Conditional | Return
 
 
 @dataclass(frozen=True)

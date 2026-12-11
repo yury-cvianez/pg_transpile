@@ -22,6 +22,39 @@ SELECT "value" + 1
 $function$;''',
         )
 
+    def test_converts_function_with_local_variable_and_conditional_return(self):
+        source = """CREATE FUNCTION pgtranspile_test.ClassificarIdade
+(
+    @Idade INT
+)
+RETURNS VARCHAR(20)
+AS
+BEGIN
+    DECLARE @Classificacao VARCHAR(20);
+
+    IF @Idade < 0
+        SET @Classificacao = 'Idade inválida';
+    ELSE IF @Idade <= 12
+        SET @Classificacao = 'Criança';
+    ELSE IF @Idade <= 17
+        SET @Classificacao = 'Adolescente';
+    ELSE IF @Idade <= 59
+        SET @Classificacao = 'Adulto';
+    ELSE
+        SET @Classificacao = 'Idoso';
+
+    RETURN @Classificacao;
+END;"""
+
+        converted = transpile_sql(source)
+
+        self.assertIn('LANGUAGE plpgsql', converted)
+        self.assertIn('"Classificacao" VARCHAR(20);', converted)
+        self.assertIn("IF \"Idade\" < 0 THEN", converted)
+        self.assertIn("ELSIF \"Idade\" <= 12 THEN", converted)
+        self.assertIn("\"Classificacao\" := 'Idade inválida';", converted)
+        self.assertIn('RETURN "Classificacao";', converted)
+
     def test_maps_tsql_bit_to_numeric_flag_type(self):
         source = "CREATE FUNCTION dbo.IsActive() RETURNS BIT AS BEGIN RETURN 1; END"
 

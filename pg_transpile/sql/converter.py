@@ -41,21 +41,35 @@ def convert(
 ) -> str:
     if isinstance(definition, ast.FunctionDefinition):
         parameters = _parameters(definition.parameters, source)
-        parameter_names = {parameter.name.casefold() for parameter in definition.parameters}
+        parameter_names = {
+            parameter.name.casefold()
+            for parameter in (*definition.parameters, *definition.declarations)
+        }
         return_type = _data_type(definition.return_type, source)
-        expression = _expression(
-            definition.return_expression,
-            source,
-            parameter_names=parameter_names,
-            source_schema=source_schema,
-            target_schema=target_schema,
-        )
-        body = f"SELECT {expression}"
+        if not definition.declarations and len(definition.statements) == 1 and isinstance(definition.statements[0], ast.Return):
+            body = "SELECT " + _expression(
+                definition.statements[0].value,
+                source,
+                parameter_names=parameter_names,
+                source_schema=source_schema,
+                target_schema=target_schema,
+            )
+            language = "SQL"
+        else:
+            body_lines = []
+            for declaration in definition.declarations:
+                body_lines.append(f"DECLARE {_quote(declaration.name)} {_data_type(declaration.data_type, source)};")
+            body_lines.append("BEGIN")
+            for statement in definition.statements:
+                body_lines.extend(_function_statement(statement, source, parameter_names, 1))
+            body_lines.append("END;")
+            body = "\n".join(body_lines)
+            language = "plpgsql"
         delimiter = _dollar_delimiter("function", body)
         return (
             f"CREATE FUNCTION {_identifier(definition.name, source_schema, target_schema, source=source, qualify=True)}({parameters})\n"
             f"RETURNS {return_type}\n"
-            "LANGUAGE SQL\n"
+            f"LANGUAGE {language}\n"
             f"AS {delimiter}\n"
             f"{body}\n"
             f"{delimiter};"
@@ -77,6 +91,40 @@ def convert(
             "$procedure$;"
         )
     raise TypeError(f"Unsupported AST node: {type(definition).__name__}")
+
+
+def _function_statement(
+    statement: ast.FunctionStatement, source: str, variable_names: set[str], indent: int
+) -> list[str]:
+    pad = "    " * indent
+    if isinstance(statement, ast.Assignment):
+        target = _expression(statement.target, source, parameter_names=variable_names)
+        value = _expression(statement.value, source, parameter_names=variable_names)
+        return [f"{pad}{target} := {value};"]
+    if isinstance(statement, ast.Return):
+        value = _expression(statement.value, source, parameter_names=variable_names)
+        return [f"{pad}RETURN {value};"]
+    if isinstance(statement, ast.Conditional):
+        lines = []
+        branch = statement
+        first = True
+        while True:
+            condition = _expression(branch.condition, source, parameter_names=variable_names)
+            lines.append(f"{pad}{'IF' if first else 'ELSIF'} {condition} THEN")
+            for child in branch.then_statements:
+                lines.extend(_function_statement(child, source, variable_names, indent + 1))
+            first = False
+            if len(branch.else_statements) == 1 and isinstance(branch.else_statements[0], ast.Conditional):
+                branch = branch.else_statements[0]
+                continue
+            if branch.else_statements:
+                lines.append(f"{pad}ELSE")
+                for child in branch.else_statements:
+                    lines.extend(_function_statement(child, source, variable_names, indent + 1))
+            break
+        lines.append(f"{pad}END IF;")
+        return lines
+    raise TranspileError(f"Comando de Function não suportado: {type(statement).__name__}", source, 0)
 
 
 def _parameter(parameter: ast.Parameter, source: str) -> str:
