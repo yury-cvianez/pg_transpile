@@ -10,12 +10,13 @@
 - [x] A tabela temporária é criada, preenchida a partir da consulta agregada e descartada com semântica compatível no PostgreSQL.
 - [x] O resultado mantém ranking, colunas, filtros, agrupamento e ordenação da procedure de origem.
 - [x] Comandos auxiliares `SET NOCOUNT ON` e `THROW` são convertidos ou tratados sem gerar SQL PostgreSQL inválido.
-- [x] Cada conjunto de resultados de Procedure é retornado por um cursor de saída, mantendo a Procedure PostgreSQL.
+- [x] A migração converte Procedures com `SELECT` de resultado em Functions tabulares e mantém como Procedures as que não retornam linhas.
 - [x] Erros de sintaxe não suportada continuam identificando a procedure e não instalam conversão parcial.
 - [x] Testes cobrem a conversão e o resultado gerado para o exemplo completo.
 
 ## Comments
 
-- A tabela temporária usa `ON COMMIT DROP` enquanto o cursor de saída está aberto; a chamada precisa ocorrer dentro de transação, fazer `FETCH` e fechar os cursores antes de reutilizar a Procedure, e então executar `COMMIT`.
+- Functions tabulares usam os metadados SQL Server das colunas retornadas; para o exemplo com tabela temporária, os tipos são inferidos da declaração da tabela local porque o SQL Server não descreve estaticamente esse resultado.
 - `SET NOCOUNT ON/OFF` é tratado como no-op. `THROW` preserva SQLSTATE e mensagem; o estado T-SQL é carregado em `DETAIL`.
+- Uma Procedure com vários result sets sequenciais é rejeitada porque uma Function tabular PostgreSQL representa um único formato de resultado.
 - O teste completo foi executado pela suíte `python -m unittest discover`.

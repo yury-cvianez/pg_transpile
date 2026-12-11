@@ -10,6 +10,8 @@ def transpile_sql(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
+    procedure_results_as_function: bool | None = None,
+    procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     """Convert one supported T-SQL object definition to PostgreSQL SQL."""
     return convert(
@@ -17,6 +19,8 @@ def transpile_sql(
         source,
         source_schema=source_schema,
         target_schema=target_schema,
+        procedure_results_as_function=procedure_results_as_function,
+        procedure_result_columns=procedure_result_columns,
     )
 
 

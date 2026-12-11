@@ -95,7 +95,7 @@ class FunctionMigrationTests(unittest.TestCase):
     def test_migrates_supported_functions_skips_existing_and_continues_after_failures(self):
         source = MemorySource(
             {
-                "unsupported": "CREATE FUNCTION dbo.Unsupported() RETURNS DATETIME AS BEGIN RETURN 1; END",
+                "unsupported": "CREATE FUNCTION dbo.Unsupported() RETURNS CURSOR AS BEGIN RETURN 1; END",
                 "db_error": "CREATE FUNCTION dbo.db_error() RETURNS INT AS BEGIN RETURN 1; END",
                 "good": "CREATE FUNCTION dbo.Good() RETURNS INT AS BEGIN RETURN 1; END",
             }
@@ -120,7 +120,7 @@ class FunctionMigrationTests(unittest.TestCase):
         self.assertEqual(source.read_names, ["unsupported", "db_error", "good"])
         self.assertEqual(len(target.created), 1)
         self.assertIn('CREATE FUNCTION "app"."Good"()', target.created[0])
-        self.assertIn("DATETIME", result.function_migrations[0].error)
+        self.assertIn("CURSOR", result.function_migrations[0].error)
         self.assertIn('CREATE FUNCTION "app"."db_error"()', result.function_migrations[1].sql)
         self.assertIn("syntax error near", result.function_migrations[1].error)
 

@@ -53,17 +53,13 @@ postgres_sql = transpile_sql(
 )
 ```
 
-The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Each result set from a Procedure is exposed through an `OUT refcursor`; call it in a transaction, fetch each cursor, then commit:
+The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. During migration, a source Procedure with one result shape and determinable result-column metadata becomes a PostgreSQL table-returning Function; a Procedure without a result `SELECT` stays a PostgreSQL Procedure. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Call a converted result-producing routine with `SELECT`:
 
 ```sql
-BEGIN;
-CALL "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31', NULL);
-FETCH ALL FROM "resultado";
-CLOSE "resultado";
-COMMIT;
+SELECT * FROM "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31');
 ```
 
-For multiple result sets, pass one `NULL` per output cursor and fetch/close each cursor opened by the selected control-flow path; unused cursor outputs can be `NULL`.
+Procedures with multiple sequential result sets cannot be represented as one PostgreSQL table-returning Function and are rejected with an explicit conversion error. Mutually exclusive result queries must have compatible output columns.
 
 Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
 

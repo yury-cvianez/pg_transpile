@@ -5,9 +5,10 @@ from pg_transpile.credentials import SourceCredentials, TargetCredentials
 
 
 class FakeCursor:
-    def __init__(self, row=None, execute_error=None):
+    def __init__(self, row=None, execute_error=None, rows=()):
         self.row = row
         self.execute_error = execute_error
+        self.rows = rows
         self.query = None
         self.parameters = None
         self.closed = False
@@ -20,6 +21,9 @@ class FakeCursor:
 
     def fetchone(self):
         return self.row
+
+    def fetchall(self):
+        return self.rows
 
     def close(self):
         self.closed = True
@@ -87,6 +91,20 @@ class CatalogAdapterTests(unittest.TestCase):
         self.assertEqual(cursor.parameters, ("dbo", "Refresh", "P", "PC", "X"))
         self.assertTrue(cursor.closed)
 
+    def test_sql_server_reads_procedure_result_columns_when_metadata_is_available(self):
+        cursor = FakeCursor(rows=[(1, "value", "int", None, None)])
+        source = SqlServerCatalog(
+            FakeConnection(cursor),
+            SourceCredentials("server", "database", "dbo", "reader", "secret"),
+        )
+
+        columns = source.get_procedure_result_columns("ReadValue")
+
+        self.assertEqual(columns, (("value", "int"),))
+        self.assertIn("sys.dm_exec_describe_first_result_set_for_object", cursor.query)
+        self.assertEqual(cursor.parameters, ("dbo", "ReadValue"))
+        self.assertTrue(cursor.closed)
+
     def test_postgres_checks_function_in_configured_schema(self):
         cursor = FakeCursor(row=(True,))
         target = PostgresTarget(
@@ -97,6 +115,20 @@ class CatalogAdapterTests(unittest.TestCase):
         self.assertTrue(target.function_exists("Calculate"))
         self.assertIn("pg_catalog.pg_proc", cursor.query)
         self.assertEqual(cursor.parameters, ("app", "Calculate"))
+        self.assertTrue(cursor.closed)
+
+    def test_postgres_checks_function_signature_for_migrated_procedures(self):
+        cursor = FakeCursor(row=(True,))
+        target = PostgresTarget(
+            FakeConnection(cursor),
+            TargetCredentials("host", 5432, "database", "app", "writer", "secret"),
+        )
+
+        self.assertTrue(target.function_exists("ReadValue", ("INTEGER",)))
+
+        self.assertIn("proc.prokind = 'f'", cursor.query)
+        self.assertIn("proc.proargtypes::text", cursor.query)
+        self.assertEqual(cursor.parameters, ("app", "ReadValue", 1, ["INTEGER"]))
         self.assertTrue(cursor.closed)
 
     def test_postgres_checks_view_and_procedure_in_configured_schema(self):

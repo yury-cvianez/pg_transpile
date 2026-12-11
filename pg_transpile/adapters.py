@@ -76,6 +76,33 @@ class SqlServerCatalog:
     def get_procedure_definition(self, name: str) -> str | None:
         return self._get_definition(name, ObjectKind.PROCEDURE, self._PROCEDURE_TYPES)
 
+    def get_procedure_result_columns(self, name: str) -> tuple[tuple[str, str], ...] | None:
+        query = (
+            "SELECT column_ordinal, name, system_type_name, error_type, error_number "
+            "FROM sys.dm_exec_describe_first_result_set_for_object("
+            "OBJECT_ID(QUOTENAME(?) + N'.' + QUOTENAME(?)), 0) "
+            "ORDER BY column_ordinal"
+        )
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(query, (self._schema, name))
+            rows = cursor.fetchall()
+            if not rows or any(row[3] is not None or row[4] is not None for row in rows):
+                return None
+            if any(row[2] is None for row in rows):
+                return None
+            return tuple(
+                (row[1] or f"column_{row[0]}", row[2])
+                for row in rows
+            )
+        except Exception:
+            # Static SQL Server metadata is unavailable for some valid procedures,
+            # especially those that create local temporary tables. The converter
+            # can still infer a result type from a parsed temporary-table definition.
+            return None
+        finally:
+            cursor.close()
+
     def _get_definition(
         self, name: str, kind: ObjectKind, object_types: tuple[str, ...]
     ) -> str | None:
@@ -144,7 +171,29 @@ class PostgresTarget:
         finally:
             cursor.close()
 
-    def function_exists(self, name: str) -> bool:
+    def function_exists(
+        self, name: str, argument_types: tuple[str, ...] | None = None
+    ) -> bool:
+        if argument_types is not None:
+            cursor = self._connection.cursor()
+            try:
+                cursor.execute(
+                    "SELECT EXISTS ("
+                    "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+                    "JOIN pg_catalog.pg_namespace AS target_schema "
+                    "ON target_schema.oid = proc.pronamespace "
+                    "WHERE target_schema.nspname = %s AND proc.proname = %s "
+                    "AND proc.prokind = 'f' AND proc.pronargs = %s "
+                    "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
+                    "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
+                    "FROM unnest(%s::text[]) WITH ORDINALITY "
+                    "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' '))",
+                    (self._schema, name, len(argument_types), list(argument_types)),
+                )
+                row = cursor.fetchone()
+                return bool(row and row[0])
+            finally:
+                cursor.close()
         return self._object_exists(
             "SELECT EXISTS ("
             "SELECT 1 FROM pg_catalog.pg_proc AS proc "

@@ -221,22 +221,85 @@ GO"""
 
         converted = transpile_sql(source)
 
-        self.assertIn('CREATE PROCEDURE "dbo"."RelatorioVendasClientes"', converted)
-        self.assertIn('OUT "resultado" REFCURSOR', converted)
+        self.assertIn('CREATE FUNCTION "dbo"."RelatorioVendasClientes"', converted)
+        self.assertIn('RETURNS TABLE ("Ranking" BIGINT, "IdCliente" INTEGER', converted)
         self.assertIn("RAISE SQLSTATE '50001'", converted)
-        self.assertIn('DROP TABLE IF EXISTS pg_temp."Relatorio";', converted)
         self.assertIn('CREATE TEMP TABLE "Relatorio"', converted)
         self.assertIn('INSERT INTO "Relatorio" ("IdCliente", "Nome", "Cidade", "QuantidadeVendas", "TotalVendido")', converted)
-        self.assertIn('OPEN "resultado" FOR\n    SELECT row_number()', converted)
-        self.assertIn('"resultado" := \'resultado\';', converted)
+        self.assertIn('RETURN QUERY\n    SELECT CAST(row_number()', converted)
         self.assertIn('ORDER BY "TotalVendido" DESC', converted)
         self.assertNotIn("NOCOUNT", converted)
-        self.assertNotIn('DROP TABLE "Relatorio"', converted)
+        self.assertNotIn("REFCURSOR", converted)
+
+    def test_converts_result_returning_procedure_to_table_function_by_default(self):
+        source = """CREATE PROCEDURE dbo.ReadValue @value INT AS
+BEGIN
+    SELECT @value AS value;
+END"""
+
+        converted = transpile_sql(source)
+
+        self.assertIn('CREATE FUNCTION "dbo"."ReadValue"("__source_value" INTEGER)', converted)
+        self.assertIn('RETURNS TABLE ("value" INTEGER)', converted)
+        self.assertIn(
+            'RETURN QUERY\n    SELECT CAST("ReadValue"."__source_value" AS INTEGER) AS "value";',
+            converted,
+        )
+        self.assertNotIn("REFCURSOR", converted)
+
+    def test_renames_procedure_variables_that_conflict_with_function_columns(self):
+        source = (
+            "CREATE PROCEDURE dbo.ReadValue @input INT AS BEGIN "
+            "DECLARE @value INT; SET @value = @input; "
+            "SELECT @value AS value; END"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn('DECLARE\n    "__source_value" INTEGER;', converted)
+        self.assertIn(
+            'CAST("ReadValue"."__source_value" AS INTEGER) AS "value"', converted
+        )
+
+    def test_infers_sql_server_count_type_for_temp_table_result(self):
+        source = (
+            "CREATE PROCEDURE dbo.CountRows AS BEGIN "
+            "CREATE TABLE #rows (id INT); "
+            "SELECT COUNT(*) AS amount FROM #rows; "
+            "DROP TABLE #rows; END"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn('RETURNS TABLE ("amount" INTEGER)', converted)
+        self.assertIn('CAST(count(*) AS INTEGER) AS "amount"', converted)
+
+    def test_maps_tsql_bit_result_to_smallint_for_boolean_expression(self):
+        source = (
+            "CREATE PROCEDURE dbo.CheckRange AS BEGIN "
+            "CREATE TABLE #values (value INT); "
+            "SELECT value BETWEEN 1 AND 2 AS matches FROM #values; "
+            "DROP TABLE #values; END"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn('RETURNS TABLE ("matches" SMALLINT)', converted)
+        self.assertIn(
+            'CASE ("value" BETWEEN 1 AND 2) WHEN TRUE THEN 1 WHEN FALSE THEN 0 ELSE NULL END',
+            converted,
+        )
 
     def test_maps_tsql_bit_to_numeric_flag_type(self):
         source = "CREATE FUNCTION dbo.IsActive() RETURNS BIT AS BEGIN RETURN 1; END"
 
         self.assertIn("RETURNS SMALLINT", transpile_sql(source))
+
+    def test_rejects_sql_server_datetime2_precision_not_representable_in_postgres(self):
+        source = "CREATE FUNCTION dbo.TimeValue() RETURNS DATETIME2 AS BEGIN RETURN NULL; END"
+
+        with self.assertRaisesRegex(TranspileError, "Precisão do tipo SQL Server não suportada"):
+            transpile_sql(source)
 
     def test_converts_view_with_basic_select(self):
         source = """CREATE VIEW dbo.ActiveCustomers
@@ -366,7 +429,7 @@ FROM "app"."Customer";''',
                 "WHERE missing.id BETWEEN 1 AND 2;"
             )
 
-    def test_procedure_returns_one_cursor_for_mutually_exclusive_queries(self):
+    def test_procedure_returns_table_function_for_mutually_exclusive_queries(self):
         source = (
             "CREATE PROCEDURE dbo.Choose(@value INT) AS BEGIN "
             "IF @value > 0 SELECT 1 AS result; ELSE SELECT 2 AS result; END"
@@ -374,19 +437,16 @@ FROM "app"."Customer";''',
 
         converted = transpile_sql(source)
 
-        self.assertEqual(converted.count('OUT "resultado" REFCURSOR'), 1)
-        self.assertEqual(converted.count('OPEN "resultado" FOR'), 2)
+        self.assertIn("CREATE FUNCTION", converted)
+        self.assertIn('RETURNS TABLE ("result" INTEGER)', converted)
+        self.assertEqual(converted.count("RETURN QUERY"), 2)
 
-    def test_procedure_returns_one_cursor_per_sequential_result_set(self):
-        converted = transpile_sql(
-            "CREATE PROCEDURE dbo.TwoResults AS BEGIN "
-            "SELECT 1 AS first_result; SELECT 2 AS second_result; END"
-        )
-
-        self.assertIn('OUT "resultado" REFCURSOR', converted)
-        self.assertIn('OUT "resultado_2" REFCURSOR', converted)
-        self.assertIn('OPEN "resultado" FOR', converted)
-        self.assertIn('OPEN "resultado_2" FOR', converted)
+    def test_rejects_sequential_result_sets_as_one_table_function(self):
+        with self.assertRaisesRegex(TranspileError, "múltiplos conjuntos de resultados"):
+            transpile_sql(
+                "CREATE PROCEDURE dbo.TwoResults AS BEGIN "
+                "SELECT 1 AS first_result; SELECT 2 AS second_result; END"
+            )
 
     def test_rejects_function_dml_and_procedure_value_return(self):
         with self.assertRaisesRegex(TranspileError, "DML em Function não é suportado"):

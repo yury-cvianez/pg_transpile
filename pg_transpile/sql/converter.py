@@ -1,5 +1,7 @@
 """Render supported SQL syntax trees as PostgreSQL definitions."""
 
+import re
+
 from . import ast
 from .errors import TranspileError
 
@@ -10,12 +12,27 @@ _TYPE_NAMES = {
     "CHAR": "CHAR",
     "DATE": "DATE",
     "DECIMAL": "NUMERIC",
+    "DATETIME": "TIMESTAMP",
+    "DATETIME2": "TIMESTAMP",
+    "FLOAT": "DOUBLE PRECISION",
     "INT": "INTEGER",
     "INTEGER": "INTEGER",
     "NCHAR": "CHAR",
     "NVARCHAR": "VARCHAR",
     "NUMERIC": "NUMERIC",
+    "REAL": "REAL",
+    "SMALLDATETIME": "TIMESTAMP",
     "SMALLINT": "SMALLINT",
+    "SMALLMONEY": "NUMERIC",
+    "MONEY": "NUMERIC",
+    "TIME": "TIME",
+    "TEXT": "TEXT",
+    "NTEXT": "TEXT",
+    "XML": "XML",
+    "TINYINT": "SMALLINT",
+    "UNIQUEIDENTIFIER": "UUID",
+    "BINARY": "BYTEA",
+    "VARBINARY": "BYTEA",
     "VARCHAR": "VARCHAR",
 }
 _FUNCTION_NAMES = {
@@ -40,6 +57,8 @@ def convert(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
+    procedure_results_as_function: bool | None = None,
+    procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     if isinstance(definition, ast.FunctionDefinition):
         parameters = _parameters(definition.parameters, source)
@@ -92,6 +111,16 @@ def convert(
         )
     if isinstance(definition, ast.ProcedureDefinition):
         result_count = _procedure_query_count(definition.statements)
+        if procedure_results_as_function is None:
+            procedure_results_as_function = result_count > 0
+        if procedure_results_as_function and result_count:
+            return _procedure_as_function(
+                definition,
+                source,
+                source_schema,
+                target_schema,
+                procedure_result_columns,
+            )
         cursor_names = _result_cursor_names(definition, result_count)
         result_cursors = _procedure_query_cursors(definition.statements, cursor_names)
         parameters = _parameters(definition.parameters, source)
@@ -133,6 +162,92 @@ def convert(
     raise TypeError(f"Unsupported AST node: {type(definition).__name__}")
 
 
+def _procedure_as_function(
+    definition: ast.ProcedureDefinition,
+    source: str,
+    source_schema: str | None,
+    target_schema: str | None,
+    result_metadata: tuple[tuple[str, str], ...] | None,
+) -> str:
+    if _procedure_query_count(definition.statements) > 1:
+        raise TranspileError(
+            "Procedure com múltiplos conjuntos de resultados não pode virar uma Function",
+            source,
+            0,
+        )
+    queries = _procedure_result_queries(definition.statements)
+    if not queries:
+        raise TranspileError("Function de Procedure exige um SELECT de resultado", source, 0)
+
+    if result_metadata is not None:
+        if not result_metadata or any(not type_name for _, type_name in result_metadata):
+            raise TranspileError("Metadados incompletos para o resultado da Procedure", source, 0)
+        columns = tuple(
+            (name or f"column_{index}", postgres_data_type_from_sqlserver(type_name, source))
+            for index, (name, type_name) in enumerate(result_metadata, start=1)
+        )
+        if any(
+            len(query.items) != len(columns)
+            and not (len(query.items) == 1 and isinstance(query.items[0].expression, ast.Wildcard))
+            for query in queries
+        ):
+            raise TranspileError(
+                "A quantidade de colunas do SELECT diverge dos metadados SQL Server",
+                source,
+                0,
+            )
+    else:
+        columns = _infer_procedure_result_columns(definition, queries[0], source)
+        for query in queries[1:]:
+            branch_columns = _infer_procedure_result_columns(definition, query, source)
+            if branch_columns != columns:
+                raise TranspileError(
+                    "SELECTs alternativos da Procedure têm formatos de resultado diferentes",
+                    source,
+                    0,
+                )
+    column_names = tuple(name.casefold() for name, _ in columns)
+    if len(column_names) != len(set(column_names)):
+        raise TranspileError("Colunas de resultado duplicadas não são suportadas", source, 0)
+
+    parameter_renames = _result_function_parameter_renames(definition, columns)
+    parameters = _parameters(definition.parameters, source, parameter_renames)
+    return_columns = ", ".join(
+        f"{_quote(name)} {type_name}" for name, type_name in columns
+    )
+    variable_names = _variable_names(definition.parameters, definition.declarations)
+    body_lines = _declarations(
+        definition.declarations, source, parameter_renames
+    )
+    body_lines.append("BEGIN")
+    for statement in definition.statements:
+        body_lines.extend(
+            _statement(
+                statement,
+                source,
+                variable_names,
+                1,
+                source_schema,
+                target_schema,
+                procedure=True,
+                variable_qualifier=definition.name.parts[-1],
+                function_result=True,
+                variable_renames=parameter_renames,
+                function_result_columns=columns,
+            )
+        )
+    body_lines.append("    RETURN;")
+    body_lines.append("END;")
+    body = "\n".join(body_lines)
+    delimiter = _dollar_delimiter("function", body)
+    return (
+        f"CREATE FUNCTION {_identifier(definition.name, source_schema, target_schema, source=source, qualify=True)}({parameters})\n"
+        f"RETURNS TABLE ({return_columns})\n"
+        "LANGUAGE plpgsql\n"
+        f"AS {delimiter}\n{body}\n{delimiter};"
+    )
+
+
 def _statement(
     statement: ast.Statement,
     source: str,
@@ -145,6 +260,9 @@ def _statement(
     variable_qualifier: str | None = None,
     result_cursors: dict[int, str] | None = None,
     defer_temp_cleanup: bool = False,
+    function_result: bool = False,
+    variable_renames: dict[str, str] | None = None,
+    function_result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> list[str]:
     pad = "    " * indent
 
@@ -156,6 +274,7 @@ def _statement(
             source_schema=source_schema,
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
 
     if isinstance(statement, ast.Assignment):
@@ -210,6 +329,18 @@ def _statement(
         )
         return [f"{pad}DROP TABLE {table};"]
     if isinstance(statement, ast.Query):
+        if function_result:
+            query = _select(
+                statement.select,
+                source,
+                source_schema,
+                target_schema,
+                variable_names=variable_names,
+                variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
+                result_columns=function_result_columns,
+            )
+            return [f"{pad}RETURN QUERY\n{pad}{query.replace(chr(10), chr(10) + pad)};"]
         cursor_name = (result_cursors or {}).get(id(statement))
         if not procedure or cursor_name is None:
             raise TranspileError("SELECT de resultado exige Procedure com cursor", source, 0)
@@ -220,6 +351,7 @@ def _statement(
             target_schema,
             variable_names=variable_names,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
         return [
             f"{pad}{_quote(cursor_name)} := '{cursor_name}';",
@@ -246,6 +378,9 @@ def _statement(
                         variable_qualifier=variable_qualifier,
                         result_cursors=result_cursors,
                         defer_temp_cleanup=defer_temp_cleanup,
+                        function_result=function_result,
+                        variable_renames=variable_renames,
+                        function_result_columns=function_result_columns,
                     )
                 )
             first = False
@@ -270,6 +405,9 @@ def _statement(
                             variable_qualifier=variable_qualifier,
                             result_cursors=result_cursors,
                             defer_temp_cleanup=defer_temp_cleanup,
+                            function_result=function_result,
+                            variable_renames=variable_renames,
+                            function_result_columns=function_result_columns,
                         )
                     )
             break
@@ -292,6 +430,7 @@ def _statement(
                 target_schema,
                 variable_names=variable_names,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             )
             column_clause = f" ({columns})" if columns else ""
             return [
@@ -323,8 +462,13 @@ def _statement(
     raise TranspileError(f"Comando não suportado: {type(statement).__name__}", source, 0)
 
 
-def _parameter(parameter: ast.Parameter, source: str) -> str:
-    return f"{_quote(parameter.name)} {_data_type(parameter.data_type, source)}"
+def _parameter(
+    parameter: ast.Parameter,
+    source: str,
+    name_overrides: dict[str, str] | None = None,
+) -> str:
+    name = (name_overrides or {}).get(parameter.name.casefold(), parameter.name)
+    return f"{_quote(name)} {_data_type(parameter.data_type, source)}"
 
 
 def postgres_data_type(data_type: ast.DataType, source: str = "") -> str:
@@ -332,8 +476,44 @@ def postgres_data_type(data_type: ast.DataType, source: str = "") -> str:
     return _data_type(data_type, source)
 
 
-def _parameters(parameters: tuple[ast.Parameter, ...], source: str) -> str:
-    return ", ".join(_parameter(parameter, source) for parameter in parameters)
+def postgres_data_type_from_sqlserver(type_name: str, source: str = "") -> str:
+    """Convert a SQL Server result metadata type name to PostgreSQL."""
+    max_length = re.fullmatch(r"\s*(?:n?varchar|varbinary)\(max\)\s*", type_name, re.IGNORECASE)
+    if max_length:
+        return "BYTEA" if "binary" in type_name.casefold() else "TEXT"
+    match = re.fullmatch(
+        r"\s*([A-Za-z][A-Za-z0-9_]*)(?:\((\d+)(?:\s*,\s*(\d+))?\))?\s*",
+        type_name,
+    )
+    if match is None:
+        if type_name.strip().casefold() in {"varchar(max)", "nvarchar(max)"}:
+            return "TEXT"
+        raise TranspileError(f"Tipo de resultado não suportado: {type_name}", source, 0)
+    name = match.group(1).upper()
+    arguments = tuple(int(value) for value in match.groups()[1:] if value is not None)
+    if name == "MONEY":
+        return "NUMERIC(19, 4)"
+    if name == "SMALLMONEY":
+        return "NUMERIC(10, 4)"
+    if name in {"FLOAT", "BINARY", "VARBINARY", "UNIQUEIDENTIFIER", "TINYINT"}:
+        arguments = ()
+    if name in {"DATETIME2", "TIME"}:
+        precision = arguments[0] if arguments else 7
+        if precision > 6:
+            raise TranspileError(
+                f"Precisão do tipo SQL Server não suportada: {type_name}", source, 0
+            )
+    return _data_type(ast.DataType(name, arguments), source)
+
+
+def _parameters(
+    parameters: tuple[ast.Parameter, ...],
+    source: str,
+    name_overrides: dict[str, str] | None = None,
+) -> str:
+    return ", ".join(
+        _parameter(parameter, source, name_overrides) for parameter in parameters
+    )
 
 
 def _variable_names(
@@ -346,19 +526,32 @@ def _variable_names(
     }
 
 
-def _declarations(declarations: tuple[ast.LocalVariable, ...], source: str) -> list[str]:
+def _declarations(
+    declarations: tuple[ast.LocalVariable, ...],
+    source: str,
+    name_overrides: dict[str, str] | None = None,
+) -> list[str]:
     if not declarations:
         return []
     return [
         "DECLARE",
         *(
-            f"    {_quote(variable.name)} {_data_type(variable.data_type, source)};"
+            f"    {_quote((name_overrides or {}).get(variable.name.casefold(), variable.name))} "
+            f"{_data_type(variable.data_type, source)};"
             for variable in declarations
         ),
     ]
 
 
 def _data_type(data_type: ast.DataType, source: str) -> str:
+    if data_type.name == "DATETIME2":
+        precision = data_type.arguments[0] if data_type.arguments else 7
+        if precision > 6:
+            raise TranspileError(
+                f"Precisão do tipo SQL Server não suportada: DATETIME2({precision})",
+                source,
+                data_type.position,
+            )
     name = _TYPE_NAMES.get(data_type.name)
     if name is None:
         raise TranspileError(
@@ -391,9 +584,16 @@ def _select(
     *,
     variable_names: set[str] | None = None,
     variable_qualifier: str | None = None,
+    variable_renames: dict[str, str] | None = None,
+    result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     items = []
-    for item in query.items:
+    use_result_columns = (
+        result_columns is not None
+        and len(query.items) == len(result_columns)
+        and not any(isinstance(item.expression, ast.Wildcard) for item in query.items)
+    )
+    for index, item in enumerate(query.items):
         rendered = _expression(
             item.expression,
             source,
@@ -401,8 +601,16 @@ def _select(
             source_schema=source_schema,
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
-        if item.alias is not None:
+        if use_result_columns:
+            output_name, output_type = result_columns[index]
+            if output_type == "SMALLINT" and _is_boolean_expression(item.expression):
+                rendered = f"CASE ({rendered}) WHEN TRUE THEN 1 WHEN FALSE THEN 0 ELSE NULL END"
+            else:
+                rendered = f"CAST({rendered} AS {output_type})"
+            rendered += f" AS {_quote(output_name)}"
+        elif item.alias is not None:
             rendered += f" AS {_quote(item.alias)}"
         items.append(rendered)
     result = "SELECT " + ", ".join(items)
@@ -419,6 +627,7 @@ def _select(
             source_schema=source_schema,
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
     if query.predicate is not None:
         result += "\nWHERE " + _expression(
@@ -428,6 +637,7 @@ def _select(
             source_schema=source_schema,
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
     if query.group_by:
         result += "\nGROUP BY " + ", ".join(
@@ -438,6 +648,7 @@ def _select(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             )
             for expression in query.group_by
         )
@@ -450,10 +661,21 @@ def _select(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             ) + (f" {item.direction}" if item.direction else "")
             for item in query.order_by
         )
     return result
+
+
+def _is_boolean_expression(expression: ast.Expression) -> bool:
+    if isinstance(expression, (ast.BetweenExpression, ast.IsNull)):
+        return True
+    if isinstance(expression, ast.BinaryExpression):
+        return expression.operator in {
+            "=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR"
+        }
+    return isinstance(expression, ast.UnaryExpression) and expression.operator == "NOT"
 
 
 def _table_reference(
@@ -478,6 +700,7 @@ def _expression(
     source_schema: str | None = None,
     target_schema: str | None = None,
     variable_qualifier: str | None = None,
+    variable_renames: dict[str, str] | None = None,
 ) -> str:
     if isinstance(expression, ast.Literal):
         return expression.value
@@ -488,7 +711,9 @@ def _expression(
             raise TranspileError(
                 f"Parâmetro não declarado: @{expression.name}", source, expression.position
             )
-        rendered = _quote(expression.name)
+        rendered = _quote(
+            (variable_renames or {}).get(expression.name.casefold(), expression.name)
+        )
         if variable_qualifier is not None:
             rendered = _quote(variable_qualifier) + "." + rendered
         return rendered
@@ -500,6 +725,7 @@ def _expression(
             source_schema=source_schema,
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
         )
         return f"{operand} IS {'NOT ' if expression.negated else ''}NULL"
     if isinstance(expression, ast.CaseExpression):
@@ -512,12 +738,13 @@ def _expression(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             )
         branches = "".join(
             " WHEN "
-            + _expression(condition, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier)
+            + _expression(condition, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames)
             + " THEN "
-            + _expression(result, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier)
+            + _expression(result, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames)
             for condition, result in expression.branches
         )
         otherwise = ""
@@ -529,6 +756,7 @@ def _expression(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             )
         return f"CASE{operand}{branches}{otherwise} END"
     if isinstance(expression, ast.Wildcard):
@@ -546,20 +774,21 @@ def _expression(
             source_schema,
             target_schema,
             variable_qualifier,
+            variable_renames,
         )
         return f"{expression.operator} {operand}" if expression.operator == "NOT" else f"{expression.operator}{operand}"
     if isinstance(expression, ast.BinaryExpression):
         precedence = ast.BINARY_PRECEDENCE[expression.operator]
         rendered = (
-            f"{_expression(expression.left, source, precedence, variable_names, source_schema, target_schema, variable_qualifier)} {expression.operator} "
-            f"{_expression(expression.right, source, precedence + 1, variable_names, source_schema, target_schema, variable_qualifier)}"
+            f"{_expression(expression.left, source, precedence, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} {expression.operator} "
+            f"{_expression(expression.right, source, precedence + 1, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)}"
         )
         return f"({rendered})" if precedence < minimum_precedence else rendered
     if isinstance(expression, ast.BetweenExpression):
         return (
-            f"{_expression(expression.expression, source, 3, variable_names, source_schema, target_schema, variable_qualifier)} "
-            f"BETWEEN {_expression(expression.lower, source, 4, variable_names, source_schema, target_schema, variable_qualifier)} "
-            f"AND {_expression(expression.upper, source, 4, variable_names, source_schema, target_schema, variable_qualifier)}"
+            f"{_expression(expression.expression, source, 3, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} "
+            f"BETWEEN {_expression(expression.lower, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} "
+            f"AND {_expression(expression.upper, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)}"
         )
     if isinstance(expression, ast.FunctionCall):
         args = ", ".join(
@@ -570,6 +799,7 @@ def _expression(
                 source_schema=source_schema,
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
             )
             for argument in expression.arguments
         )
@@ -604,6 +834,7 @@ def _expression(
                     source_schema=source_schema,
                     target_schema=target_schema,
                     variable_qualifier=variable_qualifier,
+                    variable_renames=variable_renames,
                 ) + (f" {item.direction}" if item.direction else "")
                 for item in expression.window_order
             )
@@ -676,6 +907,33 @@ def _procedure_query_count(statements: tuple[ast.Statement, ...]) -> int:
     return count
 
 
+def _result_function_parameter_renames(
+    definition: ast.ProcedureDefinition,
+    columns: tuple[tuple[str, str], ...],
+) -> dict[str, str]:
+    output_names = {name.casefold() for name, _ in columns}
+    used_names = {
+        item.name.casefold() for item in (*definition.parameters, *definition.declarations)
+    } | output_names
+    renames = {}
+    for variable in (*definition.parameters, *definition.declarations):
+        if variable.name.casefold() not in output_names:
+            continue
+        candidate = f"__source_{variable.name}"
+        suffix = 1
+        while candidate.casefold() in used_names:
+            candidate = f"__source_{variable.name}_{suffix}"
+            suffix += 1
+        used_names.add(candidate.casefold())
+        renames[variable.name.casefold()] = candidate
+    return renames
+
+
+def procedure_returns_rows(definition: ast.ProcedureDefinition) -> bool:
+    """Whether a source Procedure has a SELECT result set for its caller."""
+    return _procedure_query_count(definition.statements) > 0
+
+
 def _result_cursor_names(
     definition: ast.ProcedureDefinition, count: int
 ) -> tuple[str, ...]:
@@ -692,6 +950,142 @@ def _result_cursor_names(
             names.append(candidate)
             used_names.add(candidate.casefold())
     return tuple(names)
+
+
+def _procedure_result_queries(
+    statements: tuple[ast.Statement, ...]
+) -> tuple[ast.SelectStatement, ...]:
+    queries = []
+    for statement in statements:
+        if isinstance(statement, ast.Query):
+            queries.append(statement.select)
+        elif isinstance(statement, ast.Conditional):
+            queries.extend(_procedure_result_queries(statement.then_statements))
+            queries.extend(_procedure_result_queries(statement.else_statements))
+    return tuple(queries)
+
+
+def _infer_procedure_result_columns(
+    definition: ast.ProcedureDefinition,
+    query: ast.SelectStatement,
+    source: str,
+) -> tuple[tuple[str, str], ...]:
+    temporary_tables: dict[str, tuple[ast.ColumnDefinition, ...]] = {}
+
+    def collect_tables(statements: tuple[ast.Statement, ...]) -> None:
+        for statement in statements:
+            if isinstance(statement, ast.CreateTempTable):
+                name = statement.table.parts[-1].lstrip("#").casefold()
+                temporary_tables[name] = statement.columns
+            elif isinstance(statement, ast.Conditional):
+                collect_tables(statement.then_statements)
+                collect_tables(statement.else_statements)
+
+    collect_tables(definition.statements)
+    source_name = (
+        query.source.name.parts[-1].lstrip("#").casefold()
+        if query.source is not None
+        else None
+    )
+    source_columns = temporary_tables.get(source_name or "", ())
+    columns_by_name = {column.name.parts[-1].casefold(): column for column in source_columns}
+    variable_types = {
+        variable.name.casefold(): variable.data_type
+        for variable in (*definition.parameters, *definition.declarations)
+    }
+    result: list[tuple[str, str]] = []
+
+    for item in query.items:
+        expressions: tuple[ast.Expression, ...]
+        if isinstance(item.expression, ast.Wildcard):
+            if not source_columns:
+                raise TranspileError(
+                    "Não é possível inferir o tipo de SELECT * sem metadados SQL Server",
+                    source,
+                    0,
+                )
+            expressions = tuple(
+                ast.Identifier((column.name.parts[-1],), column.name.position)
+                for column in source_columns
+            )
+        else:
+            expressions = (item.expression,)
+
+        for expression in expressions:
+            if item.alias is not None and len(expressions) == 1:
+                name = item.alias
+            elif isinstance(expression, ast.Identifier):
+                name = expression.parts[-1]
+            elif isinstance(expression, ast.FunctionCall):
+                name = expression.name.parts[-1].lower()
+            else:
+                name = f"column_{len(result) + 1}"
+            type_name = _infer_result_expression_type(
+                expression, columns_by_name, variable_types, source
+            )
+            if name.casefold() in {column_name.casefold() for column_name, _ in result}:
+                raise TranspileError(f"Coluna de resultado duplicada: {name}", source, 0)
+            result.append((name, type_name))
+    if not result:
+        raise TranspileError("SELECT de resultado não contém colunas", source, 0)
+    return tuple(result)
+
+
+def _infer_result_expression_type(
+    expression: ast.Expression,
+    columns: dict[str, ast.ColumnDefinition],
+    variables: dict[str, ast.DataType],
+    source: str,
+) -> str:
+    if isinstance(expression, ast.Identifier):
+        column = columns.get(expression.parts[-1].casefold())
+        if column is None:
+            raise TranspileError(
+                f"Metadados SQL Server necessários para inferir a coluna '{expression.parts[-1]}'",
+                source,
+                expression.position,
+            )
+        return _data_type(column.data_type, source)
+    if isinstance(expression, ast.ParameterReference):
+        data_type = variables.get(expression.name.casefold())
+        if data_type is None:
+            raise TranspileError(f"Parâmetro não declarado: @{expression.name}", source, expression.position)
+        return _data_type(data_type, source)
+    if isinstance(expression, ast.Literal):
+        if expression.value.startswith("'"):
+            return "TEXT"
+        if expression.value.upper() == "NULL":
+            raise TranspileError("Não é possível inferir o tipo de uma coluna NULL", source, 0)
+        return "NUMERIC" if "." in expression.value else "INTEGER"
+    if isinstance(expression, ast.FunctionCall):
+        name = expression.name.parts[-1].upper()
+        if name == "ROW_NUMBER":
+            return "BIGINT"
+        if name == "COUNT":
+            return "INTEGER"
+        if name in {"SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "COALESCE"} and expression.arguments:
+            return _infer_result_expression_type(
+                expression.arguments[0], columns, variables, source
+            )
+    if isinstance(expression, (ast.BetweenExpression, ast.IsNull)):
+        return "SMALLINT"
+    if isinstance(expression, ast.BinaryExpression):
+        if expression.operator in {"=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR"}:
+            return "SMALLINT"
+        return _infer_result_expression_type(expression.left, columns, variables, source)
+    if isinstance(expression, ast.UnaryExpression):
+        return "SMALLINT" if expression.operator == "NOT" else _infer_result_expression_type(
+            expression.operand, columns, variables, source
+        )
+    if isinstance(expression, ast.CaseExpression) and expression.branches:
+        return _infer_result_expression_type(
+            expression.branches[0][1], columns, variables, source
+        )
+    raise TranspileError(
+        f"Não é possível inferir o tipo da expressão de resultado {type(expression).__name__}",
+        source,
+        0,
+    )
 
 
 def _procedure_query_cursors(

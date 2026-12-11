@@ -8,7 +8,7 @@ from typing import ContextManager, Protocol, Sequence
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
 from .sql import ast
-from .sql.converter import postgres_data_type
+from .sql.converter import postgres_data_type, procedure_returns_rows
 from .sql.parser import parse
 from .transpiler import transpile_sql
 
@@ -38,6 +38,7 @@ class ObjectMigrationResult:
     status: MigrationStatus
     sql: str | None = None
     error: str | None = None
+    target_kind: ObjectKind | None = None
 
 
 FunctionMigrationStatus = MigrationStatus
@@ -63,11 +64,17 @@ class SourceCatalog(Protocol):
 
     def get_procedure_definition(self, name: str) -> str | None: ...
 
+    def get_procedure_result_columns(
+        self, name: str
+    ) -> tuple[tuple[str, str], ...] | None: ...
+
 
 class TargetCatalog(Protocol):
     def validate(self) -> None: ...
 
-    def function_exists(self, name: str) -> bool: ...
+    def function_exists(
+        self, name: str, argument_types: tuple[str, ...] | None = None
+    ) -> bool: ...
 
     def create_function(self, sql: str) -> None: ...
 
@@ -141,9 +148,11 @@ def _migrate_objects(
     results = []
     for name in names:
         converted_sql = None
+        target_kind = kind
         try:
             definition = None
             argument_types: tuple[str, ...] = ()
+            result_columns: tuple[tuple[str, str], ...] | None = None
             if kind is ObjectKind.PROCEDURE:
                 definition = _object_definition(source, kind, name)
                 if not definition:
@@ -159,11 +168,27 @@ def _migrate_objects(
                     postgres_data_type(parameter.data_type, definition)
                     for parameter in parsed.parameters
                 )
-            if _object_exists(target, kind, name, argument_types):
+                if procedure_returns_rows(parsed):
+                    target_kind = ObjectKind.FUNCTION
+            if _object_exists(
+                target,
+                target_kind,
+                name,
+                argument_types,
+                function_signature=(
+                    kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION
+                ),
+            ):
                 results.append(
-                    ObjectMigrationResult(name, MigrationStatus.SKIPPED)
+                    ObjectMigrationResult(
+                        name, MigrationStatus.SKIPPED, target_kind=target_kind
+                    )
                 )
                 continue
+            if kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION:
+                describe_result = getattr(source, "get_procedure_result_columns", None)
+                if describe_result is not None:
+                    result_columns = describe_result(name)
             if definition is None:
                 definition = _object_definition(source, kind, name)
             if not definition:
@@ -172,15 +197,25 @@ def _migrate_objects(
                 definition,
                 source_schema=credentials.source.schema,
                 target_schema=credentials.target.schema,
+                procedure_results_as_function=(
+                    kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION
+                ),
+                procedure_result_columns=result_columns,
             )
-            _create_object(target, kind, converted_sql)
+            _create_object(target, target_kind, converted_sql)
             results.append(
-                ObjectMigrationResult(name, MigrationStatus.CREATED)
+                ObjectMigrationResult(
+                    name, MigrationStatus.CREATED, target_kind=target_kind
+                )
             )
         except Exception as error:
             results.append(
                 ObjectMigrationResult(
-                    name, MigrationStatus.FAILED, sql=converted_sql, error=str(error)
+                    name,
+                    MigrationStatus.FAILED,
+                    sql=converted_sql,
+                    error=str(error),
+                    target_kind=target_kind,
                 )
             )
     return tuple(results)
@@ -201,8 +236,12 @@ def _object_exists(
     kind: ObjectKind,
     name: str,
     argument_types: tuple[str, ...] = (),
+    *,
+    function_signature: bool = False,
 ) -> bool:
     if kind is ObjectKind.FUNCTION:
+        if function_signature:
+            return target.function_exists(name, argument_types)
         return target.function_exists(name)
     if kind is ObjectKind.VIEW:
         return target.view_exists(name)

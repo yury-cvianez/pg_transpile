@@ -74,10 +74,14 @@ def _print_result(result: MigrationRunResult, output: TextIO) -> None:
             print(f"\nMigração de {kind}:", file=output)
             for migration in migrations:
                 if migration.status is MigrationStatus.CREATED:
-                    print(f"  {migration.name}: criada.", file=output)
+                    target_kind = migration.target_kind.value if migration.target_kind else singular
+                    qualifier = f" como {target_kind}" if target_kind != singular else ""
+                    print(f"  {migration.name}: criada{qualifier}.", file=output)
                 elif migration.status is MigrationStatus.SKIPPED:
+                    target_kind = migration.target_kind.value if migration.target_kind else singular
+                    qualifier = f" como {target_kind}" if target_kind != singular else ""
                     print(
-                        f"  {migration.name}: já existe no destino; não foi substituída.",
+                        f"  {migration.name}: já existe no destino{qualifier}; não foi substituída.",
                         file=output,
                     )
                 else:

@@ -55,10 +55,33 @@ class MemorySource:
         return self.definitions[ObjectKind.PROCEDURE].get(name)
 
 
+class ResultMemorySource(MemorySource):
+    def __init__(self):
+        super().__init__()
+        self.definitions[ObjectKind.PROCEDURE].update(
+            {
+                "result_proc": (
+                    "CREATE PROCEDURE dbo.result_proc @value INT AS BEGIN "
+                    "SELECT @value AS value; END"
+                ),
+                "no_result_proc": "CREATE PROCEDURE dbo.no_result_proc AS BEGIN END",
+            }
+        )
+
+    def list_objects(self, kind):
+        if kind is ObjectKind.PROCEDURE:
+            return ("result_proc", "no_result_proc")
+        return super().list_objects(kind)
+
+    def get_procedure_result_columns(self, name):
+        return (("value", "int"),) if name == "result_proc" else None
+
+
 class MemoryTarget:
     def __init__(self):
         self.created_views = []
         self.created_procedures = []
+        self.created_functions = []
 
     def validate(self):
         pass
@@ -71,6 +94,9 @@ class MemoryTarget:
             name == "overloaded_proc" and argument_types == ("TEXT",)
         )
 
+    def function_exists(self, _name, _argument_types=None):
+        return False
+
     def create_view(self, sql):
         if '"db_error_view"' in sql:
             raise RuntimeError("view creation failed")
@@ -80,6 +106,9 @@ class MemoryTarget:
         if '"db_error_proc"' in sql:
             raise RuntimeError("procedure creation failed")
         self.created_procedures.append(sql)
+
+    def create_function(self, sql):
+        self.created_functions.append(sql)
 
 
 class MemoryConnector:
@@ -95,6 +124,11 @@ class MemoryConnector:
 class SelectAll:
     def select(self, _kind, names):
         return names
+
+
+class SelectProcedures:
+    def select(self, kind, names):
+        return names if kind is ObjectKind.PROCEDURE else ()
 
 
 class ViewProcedureMigrationTests(unittest.TestCase):
@@ -181,6 +215,40 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         self.assertIn("Comando ainda não é suportado", result.procedure_migrations[0].error)
         self.assertIn('CREATE PROCEDURE "app"."db_error_proc"', result.procedure_migrations[1].sql)
         self.assertIn("procedure creation failed", result.procedure_migrations[1].error)
+
+    def test_migrates_result_returning_procedure_as_function(self):
+        source = ResultMemorySource()
+        target = MemoryTarget()
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            SelectAll(),
+        ).execute()
+
+        self.assertEqual(len(target.created_functions), 1)
+        self.assertIn('CREATE FUNCTION "app"."result_proc"', target.created_functions[0])
+        self.assertIn('RETURNS TABLE ("value" INTEGER)', target.created_functions[0])
+        self.assertEqual(len(target.created_procedures), 1)
+        self.assertIn('CREATE PROCEDURE "app"."no_result_proc"', target.created_procedures[0])
+        self.assertEqual(
+            {item.name: item.target_kind for item in result.procedure_migrations},
+            {"result_proc": ObjectKind.FUNCTION, "no_result_proc": ObjectKind.PROCEDURE},
+        )
+
+    def test_cli_reports_source_procedure_created_as_postgres_function(self):
+        output = StringIO()
+
+        exit_code = main(
+            ["--credentials", str(self.credentials_path)],
+            connector=MemoryConnector(ResultMemorySource(), MemoryTarget()),
+            selector=SelectProcedures(),
+            output=output,
+            error_output=StringIO(),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("result_proc: criada como Function.", output.getvalue())
 
     def test_cli_reports_view_and_procedure_failures_and_continues(self):
         source = MemorySource()
