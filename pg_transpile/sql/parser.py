@@ -7,7 +7,8 @@ from .lexer import Token, TokenKind, tokenize
 
 _STRUCTURAL_KEYWORDS = {
     "ALTER", "AS", "BEGIN", "CASE", "CREATE", "DECLARE", "DELETE", "ELSE", "END",
-    "FROM", "FUNCTION", "IF", "INNER", "INSERT", "INTO", "JOIN", "LEFT", "NOT",
+    "FROM", "FUNCTION", "GROUP", "BY", "ORDER", "OVER", "ASC", "DESC",
+    "IF", "INNER", "INSERT", "INTO", "JOIN", "LEFT", "NOT",
     "NULL", "ON", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "THEN",
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
@@ -253,6 +254,7 @@ class Parser:
                 qualifiers.add(".".join(table.name.parts).casefold())
 
         expressions = [item.expression for item in query.items]
+        expressions.extend(query.group_by)
         expressions.extend(join.condition for join in query.joins)
         if query.predicate is not None:
             expressions.append(query.predicate)
@@ -280,6 +282,9 @@ class Parser:
         elif isinstance(expression, ast.FunctionCall):
             for argument in expression.arguments:
                 self._validate_expression_qualifiers(argument, qualifiers)
+            if expression.window_order is not None:
+                for item in expression.window_order:
+                    self._validate_expression_qualifiers(item.expression, qualifiers)
         elif isinstance(expression, ast.IsNull):
             self._validate_expression_qualifiers(expression.expression, qualifiers)
         elif isinstance(expression, ast.CaseExpression):
@@ -386,7 +391,14 @@ class Parser:
         predicate = None
         if self._match("WHERE"):
             predicate = self._parse_expression()
-        return ast.SelectStatement(tuple(items), source, tuple(joins), predicate)
+        group_by = ()
+        if self._match("GROUP"):
+            self._expect("BY")
+            expressions = [self._parse_expression()]
+            while self._match(","):
+                expressions.append(self._parse_expression())
+            group_by = tuple(expressions)
+        return ast.SelectStatement(tuple(items), source, tuple(joins), predicate, group_by)
 
     def _parse_table_reference(self) -> ast.TableReference:
         name = self._parse_identifier()
@@ -460,9 +472,28 @@ class Parser:
                         if self._match(")"):
                             break
                         self._expect(",")
-                return ast.FunctionCall(name, tuple(arguments), token.start)
+                window_order = self._parse_window_order() if self._match("OVER") else None
+                return ast.FunctionCall(name, tuple(arguments), token.start, window_order)
             return name
         self._fail("Expressão não suportada", token)
+
+    def _parse_window_order(self) -> tuple[ast.OrderByItem, ...]:
+        self._expect("(")
+        self._expect("ORDER")
+        self._expect("BY")
+        items = []
+        while True:
+            expression = self._parse_expression()
+            direction = None
+            if self._match("ASC"):
+                direction = "ASC"
+            elif self._match("DESC"):
+                direction = "DESC"
+            items.append(ast.OrderByItem(expression, direction))
+            if not self._match(","):
+                break
+        self._expect(")")
+        return tuple(items)
 
     def _parse_case_expression(self) -> ast.CaseExpression:
         self._expect("CASE")

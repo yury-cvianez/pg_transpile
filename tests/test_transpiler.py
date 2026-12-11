@@ -184,6 +184,32 @@ FROM "dbo"."Customer"
 WHERE "active" = 1;''',
         )
 
+    def test_converts_view_with_grouped_aggregates_and_window_function(self):
+        source = """CREATE VIEW dbo.VW_ResumoVendasClientes AS
+SELECT
+    ROW_NUMBER() OVER (ORDER BY SUM(V.Valor) DESC) AS Ranking,
+    C.IdCliente,
+    C.Nome,
+    C.Cidade,
+    COUNT(V.IdVenda) AS QuantidadeVendas,
+    SUM(V.Valor) AS TotalVendido,
+    AVG(V.Valor) AS MediaVenda,
+    MAX(V.DataVenda) AS UltimaVenda
+FROM Clientes C
+INNER JOIN Vendas V ON C.IdCliente = V.IdCliente
+WHERE V.Status = 'Concluída'
+GROUP BY C.IdCliente, C.Nome, C.Cidade;"""
+
+        self.assertEqual(
+            transpile_sql(source),
+            '''CREATE VIEW "dbo"."VW_ResumoVendasClientes" AS
+SELECT row_number() OVER (ORDER BY sum("V"."Valor") DESC) AS "Ranking", "C"."IdCliente", "C"."Nome", "C"."Cidade", count("V"."IdVenda") AS "QuantidadeVendas", sum("V"."Valor") AS "TotalVendido", avg("V"."Valor") AS "MediaVenda", max("V"."DataVenda") AS "UltimaVenda"
+FROM "Clientes" AS "C"
+INNER JOIN "Vendas" AS "V" ON "C"."IdCliente" = "V"."IdCliente"
+WHERE "V"."Status" = 'Concluída'
+GROUP BY "C"."IdCliente", "C"."Nome", "C"."Cidade";''',
+        )
+
     def test_converts_searched_and_simple_case_expressions(self):
         searched = "CREATE VIEW dbo.v AS SELECT CASE WHEN active = 1 THEN 'yes' ELSE 'no' END AS status FROM dbo.Item;"
         simple = "CREATE FUNCTION dbo.f(@code INT) RETURNS VARCHAR(10) AS BEGIN RETURN CASE @code WHEN 1 THEN 'one' ELSE 'other' END; END"

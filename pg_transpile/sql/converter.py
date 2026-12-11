@@ -27,6 +27,7 @@ _FUNCTION_NAMES = {
     "MIN": "min",
     "NULLIF": "nullif",
     "ROUND": "round",
+    "ROW_NUMBER": "row_number",
     "SUM": "sum",
     "UPPER": "upper",
 }
@@ -328,6 +329,16 @@ def _select(
             source_schema=source_schema,
             target_schema=target_schema,
         )
+    if query.group_by:
+        result += "\nGROUP BY " + ", ".join(
+            _expression(
+                expression,
+                source,
+                source_schema=source_schema,
+                target_schema=target_schema,
+            )
+            for expression in query.group_by
+        )
     return result
 
 
@@ -445,8 +456,39 @@ def _expression(
         if len(expression.name.parts) == 1:
             builtin = _FUNCTION_NAMES.get(expression.name.parts[0].upper())
             if builtin is not None:
-                return f"{builtin}({args})"
-        return f"{_identifier(expression.name, source_schema, target_schema, source=source, qualify=True)}({args})"
+                rendered = f"{builtin}({args})"
+            else:
+                function_name = _identifier(
+                    expression.name,
+                    source_schema,
+                    target_schema,
+                    source=source,
+                    qualify=True,
+                )
+                rendered = f"{function_name}({args})"
+        else:
+            function_name = _identifier(
+                expression.name,
+                source_schema,
+                target_schema,
+                source=source,
+                qualify=True,
+            )
+            rendered = f"{function_name}({args})"
+        if expression.window_order is not None:
+            ordering = ", ".join(
+                _expression(
+                    item.expression,
+                    source,
+                    variable_names=variable_names,
+                    source_schema=source_schema,
+                    target_schema=target_schema,
+                    variable_qualifier=variable_qualifier,
+                ) + (f" {item.direction}" if item.direction else "")
+                for item in expression.window_order
+            )
+            rendered += f" OVER (ORDER BY {ordering})"
+        return rendered
     raise TranspileError(f"Expressão não suportada: {type(expression).__name__}", source, 0)
 
 

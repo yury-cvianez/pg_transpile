@@ -79,6 +79,13 @@ class FunctionCall:
     name: Identifier
     arguments: tuple[Expression, ...]
     position: int = 0
+    window_order: tuple[OrderByItem, ...] | None = None
+
+
+@dataclass(frozen=True)
+class OrderByItem:
+    expression: Expression
+    direction: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,6 +132,7 @@ class SelectStatement:
     source: TableReference | None = None
     joins: tuple[Join, ...] = ()
     predicate: Expression | None = None
+    group_by: tuple[Expression, ...] = ()
 
 
 @dataclass(frozen=True)

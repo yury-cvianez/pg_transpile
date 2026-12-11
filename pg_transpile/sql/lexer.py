@@ -107,7 +107,7 @@ def tokenize(source: str) -> tuple[Token, ...]:
             i += 1
             if i < len(source) and source[i] == "@":
                 raise TranspileError("Variáveis globais @@ não são suportadas", source, start)
-            if i >= len(source) or not _identifier_start(source[i]):
+            if i >= len(source) or not _parameter_start(source[i]):
                 raise TranspileError("Parâmetro T-SQL inválido", source, start)
             i += 1
             while i < len(source) and _identifier_continue(source[i]):
@@ -170,6 +170,10 @@ def _read_string(source: str, i: int, start: int) -> tuple[Token, int]:
 
 
 def _identifier_start(char: str) -> bool:
+    return char in "_#" or char.isalpha()
+
+
+def _parameter_start(char: str) -> bool:
     return char == "_" or char.isalpha()
 
 
