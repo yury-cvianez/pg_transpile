@@ -52,8 +52,10 @@ END;"""
         self.assertIn('DECLARE\n    "Classificacao" VARCHAR(20);', converted)
         self.assertIn('IF "ClassificarIdade"."Idade" < 0 THEN', converted)
         self.assertIn('ELSIF "ClassificarIdade"."Idade" <= 12 THEN', converted)
-        self.assertIn('"ClassificarIdade"."Classificacao" := \'Idade inválida\';', converted)
-        self.assertIn('RETURN "ClassificarIdade"."Classificacao";', converted)
+        self.assertIn('<<__locals>>\nDECLARE', converted)
+        self.assertIn('"__locals"."Classificacao" := \'Idade inválida\';', converted)
+        self.assertIn('RETURN "__locals"."Classificacao";', converted)
+        self.assertNotIn('"ClassificarIdade"."Classificacao"', converted)
 
     def test_converts_function_with_multiple_statements_and_nested_blocks(self):
         source = """CREATE FUNCTION dbo.Adjust(@value INT)
@@ -83,19 +85,20 @@ END;"""
 RETURNS INTEGER
 LANGUAGE plpgsql
 AS $function$
+<<__locals>>
 DECLARE
     "result" INTEGER;
 BEGIN
     IF "Adjust"."value" > 0 THEN
-        "Adjust"."result" := "Adjust"."value";
-        IF "Adjust"."result" IS NOT NULL THEN
-            "Adjust"."result" := "Adjust"."result" + 1;
-            "Adjust"."result" := "Adjust"."result" * 2;
+        "__locals"."result" := "Adjust"."value";
+        IF "__locals"."result" IS NOT NULL THEN
+            "__locals"."result" := "__locals"."result" + 1;
+            "__locals"."result" := "__locals"."result" * 2;
         END IF;
     ELSE
-        "Adjust"."result" := 0;
+        "__locals"."result" := 0;
     END IF;
-    RETURN "Adjust"."result";
+    RETURN "__locals"."result";
 END;
 $function$;''',
         )
@@ -120,8 +123,29 @@ END;"""
         converted = transpile_sql(source)
 
         self.assertIn('DECLARE\n    "result" INTEGER;\nBEGIN', converted)
-        self.assertIn('IF "ValueOrZero"."value" > 0 THEN\n        "ValueOrZero"."result" := "ValueOrZero"."value";', converted)
+        self.assertIn('IF "ValueOrZero"."value" > 0 THEN\n        "__locals"."result" := "ValueOrZero"."value";', converted)
         self.assertNotIn("DECLARE", converted[converted.index("BEGIN"):])
+
+    def test_function_local_variable_uses_labeled_block_qualifier(self):
+        source = """CREATE FUNCTION dbo.CalcularDesconto
+(
+    @Preco NUMERIC(10, 2),
+    @PercentualDesconto NUMERIC(5, 2)
+)
+RETURNS NUMERIC(10, 2)
+AS
+BEGIN
+    DECLARE @PrecoFinal NUMERIC(10, 2);
+    SET @PrecoFinal = @Preco - @Preco * @PercentualDesconto / 100;
+    RETURN @PrecoFinal;
+END;"""
+
+        converted = transpile_sql(source)
+
+        self.assertIn('<<__locals>>\nDECLARE', converted)
+        self.assertIn('"__locals"."PrecoFinal" := "CalcularDesconto"."Preco"', converted)
+        self.assertIn('RETURN "__locals"."PrecoFinal";', converted)
+        self.assertNotIn('"CalcularDesconto"."PrecoFinal"', converted)
 
     def test_converts_function_that_returns_from_each_conditional_branch(self):
         source = "CREATE FUNCTION dbo.Sign(@value INT) RETURNS INT AS BEGIN IF @value < 0 BEGIN RETURN -1; END ELSE BEGIN RETURN 1; END END"
@@ -152,6 +176,7 @@ END;"""
             '''CREATE PROCEDURE "app"."UpdateCustomer"("id" INTEGER, "name" VARCHAR(40))
 LANGUAGE plpgsql
 AS $procedure$
+<<__locals>>
 DECLARE
     "audit_name" VARCHAR(40);
     "row_count" INTEGER;
@@ -257,8 +282,9 @@ END"""
         converted = transpile_sql(source)
 
         self.assertIn('DECLARE\n    "__source_value" INTEGER;', converted)
+        self.assertIn('"__locals"."__source_value" := "ReadValue"."input";', converted)
         self.assertIn(
-            'CAST("ReadValue"."__source_value" AS INTEGER) AS "value"', converted
+            'CAST("__locals"."__source_value" AS INTEGER) AS "value"', converted
         )
 
     def test_infers_sql_server_count_type_for_temp_table_result(self):

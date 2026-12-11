@@ -49,6 +49,7 @@ _FUNCTION_NAMES = {
     "SUM": "sum",
     "UPPER": "upper",
 }
+_LOCAL_VARIABLE_BLOCK = "__locals"
 
 
 def convert(
@@ -78,7 +79,12 @@ def convert(
             )
             language = "SQL"
         else:
+            local_variable_names = {
+                variable.name.casefold() for variable in definition.declarations
+            }
             body_lines = _declarations(definition.declarations, source)
+            if local_variable_names:
+                body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
             body_lines.append("BEGIN")
             for statement in definition.statements:
                 body_lines.extend(
@@ -90,6 +96,7 @@ def convert(
                         source_schema,
                         target_schema,
                         variable_qualifier=definition.name.parts[-1],
+                        local_variable_names=local_variable_names,
                     )
                 )
             body_lines.append("END;")
@@ -130,7 +137,12 @@ def convert(
             )
             parameters += (", " if parameters else "") + output_parameters
         variable_names = _variable_names(definition.parameters, definition.declarations)
+        local_variable_names = {
+            variable.name.casefold() for variable in definition.declarations
+        }
         body_lines = _declarations(definition.declarations, source)
+        if local_variable_names:
+            body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
         body_lines.append("BEGIN")
         if definition.statements:
             for statement in definition.statements:
@@ -144,6 +156,7 @@ def convert(
                         target_schema,
                         procedure=True,
                         variable_qualifier=definition.name.parts[-1],
+                        local_variable_names=local_variable_names,
                         result_cursors=result_cursors,
                         defer_temp_cleanup=bool(cursor_names),
                     )
@@ -216,9 +229,14 @@ def _procedure_as_function(
         f"{_quote(name)} {type_name}" for name, type_name in columns
     )
     variable_names = _variable_names(definition.parameters, definition.declarations)
+    local_variable_names = {
+        variable.name.casefold() for variable in definition.declarations
+    }
     body_lines = _declarations(
         definition.declarations, source, parameter_renames
     )
+    if local_variable_names:
+        body_lines.insert(0, f"<<{_LOCAL_VARIABLE_BLOCK}>>")
     body_lines.append("BEGIN")
     for statement in definition.statements:
         body_lines.extend(
@@ -231,6 +249,7 @@ def _procedure_as_function(
                 target_schema,
                 procedure=True,
                 variable_qualifier=definition.name.parts[-1],
+                local_variable_names=local_variable_names,
                 function_result=True,
                 variable_renames=parameter_renames,
                 function_result_columns=columns,
@@ -263,6 +282,7 @@ def _statement(
     function_result: bool = False,
     variable_renames: dict[str, str] | None = None,
     function_result_columns: tuple[tuple[str, str], ...] | None = None,
+    local_variable_names: set[str] | None = None,
 ) -> list[str]:
     pad = "    " * indent
 
@@ -275,6 +295,7 @@ def _statement(
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
 
     if isinstance(statement, ast.Assignment):
@@ -338,6 +359,7 @@ def _statement(
                 variable_names=variable_names,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
                 result_columns=function_result_columns,
             )
             return [f"{pad}RETURN QUERY\n{pad}{query.replace(chr(10), chr(10) + pad)};"]
@@ -352,6 +374,7 @@ def _statement(
             variable_names=variable_names,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
         return [
             f"{pad}{_quote(cursor_name)} := '{cursor_name}';",
@@ -376,6 +399,7 @@ def _statement(
                         target_schema,
                         procedure=procedure,
                         variable_qualifier=variable_qualifier,
+                        local_variable_names=local_variable_names,
                         result_cursors=result_cursors,
                         defer_temp_cleanup=defer_temp_cleanup,
                         function_result=function_result,
@@ -403,6 +427,7 @@ def _statement(
                             target_schema,
                             procedure=procedure,
                             variable_qualifier=variable_qualifier,
+                            local_variable_names=local_variable_names,
                             result_cursors=result_cursors,
                             defer_temp_cleanup=defer_temp_cleanup,
                             function_result=function_result,
@@ -431,6 +456,7 @@ def _statement(
                 variable_names=variable_names,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             )
             column_clause = f" ({columns})" if columns else ""
             return [
@@ -585,6 +611,7 @@ def _select(
     variable_names: set[str] | None = None,
     variable_qualifier: str | None = None,
     variable_renames: dict[str, str] | None = None,
+    local_variable_names: set[str] | None = None,
     result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     items = []
@@ -602,6 +629,7 @@ def _select(
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
         if use_result_columns:
             output_name, output_type = result_columns[index]
@@ -628,6 +656,7 @@ def _select(
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
     if query.predicate is not None:
         result += "\nWHERE " + _expression(
@@ -638,6 +667,7 @@ def _select(
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
     if query.group_by:
         result += "\nGROUP BY " + ", ".join(
@@ -649,6 +679,7 @@ def _select(
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             )
             for expression in query.group_by
         )
@@ -662,6 +693,7 @@ def _select(
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             ) + (f" {item.direction}" if item.direction else "")
             for item in query.order_by
         )
@@ -701,6 +733,7 @@ def _expression(
     target_schema: str | None = None,
     variable_qualifier: str | None = None,
     variable_renames: dict[str, str] | None = None,
+    local_variable_names: set[str] | None = None,
 ) -> str:
     if isinstance(expression, ast.Literal):
         return expression.value
@@ -714,7 +747,9 @@ def _expression(
         rendered = _quote(
             (variable_renames or {}).get(expression.name.casefold(), expression.name)
         )
-        if variable_qualifier is not None:
+        if expression.name.casefold() in (local_variable_names or set()):
+            rendered = _quote(_LOCAL_VARIABLE_BLOCK) + "." + rendered
+        elif variable_qualifier is not None:
             rendered = _quote(variable_qualifier) + "." + rendered
         return rendered
     if isinstance(expression, ast.IsNull):
@@ -726,6 +761,7 @@ def _expression(
             target_schema=target_schema,
             variable_qualifier=variable_qualifier,
             variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
         )
         return f"{operand} IS {'NOT ' if expression.negated else ''}NULL"
     if isinstance(expression, ast.CaseExpression):
@@ -739,12 +775,13 @@ def _expression(
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             )
         branches = "".join(
             " WHEN "
-            + _expression(condition, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames)
+            + _expression(condition, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames, local_variable_names=local_variable_names)
             + " THEN "
-            + _expression(result, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames)
+            + _expression(result, source, variable_names=variable_names, source_schema=source_schema, target_schema=target_schema, variable_qualifier=variable_qualifier, variable_renames=variable_renames, local_variable_names=local_variable_names)
             for condition, result in expression.branches
         )
         otherwise = ""
@@ -757,6 +794,7 @@ def _expression(
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             )
         return f"CASE{operand}{branches}{otherwise} END"
     if isinstance(expression, ast.Wildcard):
@@ -775,20 +813,21 @@ def _expression(
             target_schema,
             variable_qualifier,
             variable_renames,
+            local_variable_names,
         )
         return f"{expression.operator} {operand}" if expression.operator == "NOT" else f"{expression.operator}{operand}"
     if isinstance(expression, ast.BinaryExpression):
         precedence = ast.BINARY_PRECEDENCE[expression.operator]
         rendered = (
-            f"{_expression(expression.left, source, precedence, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} {expression.operator} "
-            f"{_expression(expression.right, source, precedence + 1, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)}"
+            f"{_expression(expression.left, source, precedence, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)} {expression.operator} "
+            f"{_expression(expression.right, source, precedence + 1, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)}"
         )
         return f"({rendered})" if precedence < minimum_precedence else rendered
     if isinstance(expression, ast.BetweenExpression):
         return (
-            f"{_expression(expression.expression, source, 3, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} "
-            f"BETWEEN {_expression(expression.lower, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)} "
-            f"AND {_expression(expression.upper, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames)}"
+            f"{_expression(expression.expression, source, 3, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)} "
+            f"BETWEEN {_expression(expression.lower, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)} "
+            f"AND {_expression(expression.upper, source, 4, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)}"
         )
     if isinstance(expression, ast.FunctionCall):
         args = ", ".join(
@@ -800,6 +839,7 @@ def _expression(
                 target_schema=target_schema,
                 variable_qualifier=variable_qualifier,
                 variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
             )
             for argument in expression.arguments
         )
@@ -835,6 +875,7 @@ def _expression(
                     target_schema=target_schema,
                     variable_qualifier=variable_qualifier,
                     variable_renames=variable_renames,
+                    local_variable_names=local_variable_names,
                 ) + (f" {item.direction}" if item.direction else "")
                 for item in expression.window_order
             )
