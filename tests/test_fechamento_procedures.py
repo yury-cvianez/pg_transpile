@@ -113,7 +113,7 @@ class ProcessarFechamentoTests(unittest.TestCase):
 
     def test_converts_queue_cursor_identity_and_ranking(self):
         for fragment in (
-            '"usp_ProcessarFechamento"."LoteID" := CAST((SELECT currval(',
+            '"usp_ProcessarFechamento"."LoteID" := CAST(trunc(CAST((SELECT currval(',
             "'\"pgtranspile_test\".\"LotesFechamento\"'::regclass",
             "IF to_regclass('pg_temp.\"FilaPedidos\"') IS NOT NULL THEN",
             'CREATE TEMP TABLE "FilaPedidos" ON COMMIT DROP AS',

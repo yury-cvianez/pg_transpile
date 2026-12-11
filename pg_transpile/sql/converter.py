@@ -1182,7 +1182,15 @@ def _expression(
             variable_renames=variable_renames,
             local_variable_names=local_variable_names,
         )
-        return f"CAST({operand} AS {_data_type(expression.data_type, source)})"
+        data_type = expression.data_type
+        if data_type.name in {"CHAR", "NCHAR", "VARCHAR", "NVARCHAR"} and not data_type.arguments:
+            # CAST/CONVERT default length in SQL Server is 30, not 1.
+            data_type = dataclasses.replace(data_type, arguments=(30,))
+        if data_type.name in {"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT"}:
+            # SQL Server truncates toward zero; PostgreSQL would round. NUMERIC
+            # keeps text and large integers exact (trunc has no text version).
+            operand = f"trunc(CAST({operand} AS NUMERIC))"
+        return f"CAST({operand} AS {_data_type(data_type, source)})"
     if isinstance(expression, ast.InExpression):
         rendered_values = ", ".join(
             _expression(value, source, 0, variable_names, source_schema, target_schema, variable_qualifier, variable_renames, local_variable_names)

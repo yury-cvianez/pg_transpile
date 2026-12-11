@@ -32,7 +32,7 @@ Cada conversão deve preservar o comportamento observável do Objeto de origem. 
 
 ## Estado
 
-Todas as construções da tabela são suportadas, e as três Procedures convertem (tickets 01 a 06 resolvidos). Os testes ficam em `tests/test_procedure_statements.py` e em `tests/test_fechamento_procedures.py`, com os fontes de origem em `tests/fixtures/`.
+Todas as construções da tabela são suportadas, e as três Procedures convertem. Os tickets 01 a 05 estão resolvidos. O 06 está `needs-info`: falta verificar a execução no PostgreSQL. Os testes ficam em `tests/test_procedure_statements.py` e em `tests/test_fechamento_procedures.py`, com os fontes de origem em `tests/fixtures/`.
 
 No destino, `LotesFechamento.DataFinalizacao` e `FechamentoPedidos.RankingLote` são `NOT NULL` sem valor padrão, mas na origem aceitam NULL. Por isso, a `usp_ProcessarFechamento` convertida falha ao executar até o DDL das tabelas ser corrigido. O problema está nas tabelas, não no transpilador.
 

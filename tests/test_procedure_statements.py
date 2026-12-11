@@ -100,7 +100,7 @@ class ConvertAndIdentityTests(unittest.TestCase):
             )
         )
 
-        self.assertIn('"p"."n" := CAST("p"."text" AS INTEGER);', converted)
+        self.assertIn('"p"."n" := CAST(trunc(CAST("p"."text" AS NUMERIC)) AS INTEGER);', converted)
         self.assertIn('"p"."text" := CAST("p"."n" AS VARCHAR(10));', converted)
 
     def test_rejects_convert_with_style(self):
@@ -117,13 +117,13 @@ class ConvertAndIdentityTests(unittest.TestCase):
         )
 
         self.assertIn(
-            '    "p"."id" := CAST((SELECT currval(pg_get_serial_sequence('
+            '    "p"."id" := CAST(trunc(CAST((SELECT currval(pg_get_serial_sequence('
             "attribute.attrelid::regclass::text, attribute.attname)) "
             "FROM pg_catalog.pg_attribute AS attribute "
             "WHERE attribute.attrelid = '\"dst\".\"Lote\"'::regclass "
             "AND attribute.attnum > 0 AND NOT attribute.attisdropped "
             "AND pg_get_serial_sequence(attribute.attrelid::regclass::text, attribute.attname) IS NOT NULL) "
-            "AS INTEGER);",
+            "AS NUMERIC)) AS INTEGER);",
             converted,
         )
 
@@ -442,7 +442,7 @@ class ReviewRegressionTests(unittest.TestCase):
     def test_convert_to_integer_truncates_like_sql_server(self):
         converted = transpile_sql(procedure("SET @n = CONVERT(INT, @d);", "@n INT OUTPUT, @d DECIMAL(5, 2)"))
 
-        self.assertIn('"p"."n" := CAST(trunc("p"."d") AS INTEGER);', converted)
+        self.assertIn('"p"."n" := CAST(trunc(CAST("p"."d" AS NUMERIC)) AS INTEGER);', converted)
 
     def test_convert_to_varchar_without_length_uses_sql_server_default_of_30(self):
         converted = transpile_sql(procedure("SET @s = CONVERT(VARCHAR, @n);", "@n INT, @s VARCHAR(30) OUTPUT"))

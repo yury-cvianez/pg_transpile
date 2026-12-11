@@ -7,7 +7,7 @@
 **Status:** resolved
 
 - [x] `DECLARE c CURSOR … FOR SELECT`, `OPEN`, `FETCH NEXT FROM c INTO @v`, `CLOSE` e `DEALLOCATE` são convertidos.
-- [x] `@@FETCH_STATUS = 0` é aceito só depois de um `FETCH` e corresponde a `FOUND`; as demais formas são rejeitadas.
+- [x] `@@FETCH_STATUS` é aceito em qualquer expressão depois de um `FETCH` e lê um status oculto (`0` ou `-1`), atualizado por cada `FETCH`. Antes de qualquer `FETCH`, é rejeitado.
 - [x] Os testes cobrem cursor vazio, com uma linha e com várias linhas.
 
 ## Comments

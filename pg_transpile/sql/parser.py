@@ -224,10 +224,11 @@ class Parser:
             table = self._parse_identifier()
             self._expect(";")
             return ast.DropTable(table)
+        offset = 2 if self._peek(1).text.upper() == "DISTINCT" else 1
         if (
             keyword == "SELECT"
-            and self._peek(1).kind is TokenKind.PARAMETER
-            and self._peek(2).text == "="
+            and self._peek(offset).kind is TokenKind.PARAMETER
+            and self._peek(offset + 1).text == "="
         ):
             targets: list[ast.ParameterReference] = []
             query = self._parse_select(allow_order_by=True, assignment_targets=targets)
@@ -325,7 +326,19 @@ class Parser:
                     "Após COMMIT, só SELECT de resultado é suportado no BEGIN TRY",
                     body[commits[0]].position,
                 )
-            try_statements = body[: commits[0]] + body[commits[0] + 1 :]
+            if self._contains_statement(body, ast.Return):
+                # SQL Server would leave the transaction open on that path.
+                self._fail_at("RETURN dentro de BEGIN TRY com transação não é suportado", start.start)
+            before_commit = body[: commits[0]]
+            try_statements = before_commit + body[commits[0] + 1 :]
+        else:
+            before_commit = try_statements
+        if self._contains_statement(before_commit, ast.Query):
+            # The rows would reach the caller even if a later error undoes the work.
+            self._fail_at(
+                "SELECT de resultado em BEGIN TRY só é suportado após COMMIT", start.start
+            )
+        if transactional:
             if not catch_statements or not isinstance(
                 catch_statements[0], ast.RollbackTransaction
             ):
@@ -447,6 +460,8 @@ class Parser:
         if self._current().text == "(":
             self._fail("SQL dinâmico com EXEC não é suportado")
         procedure = self._parse_identifier()
+        if procedure.parts[-1].casefold() == "sp_executesql":
+            self._fail_at("SQL dinâmico com sp_executesql não é suportado", procedure.position)
         arguments: list[ast.ExecuteArgument] = []
         while self._current().text not in {";", ""} and self._current().text.upper() != "END":
             if arguments:
@@ -456,6 +471,8 @@ class Parser:
             if start.kind is TokenKind.PARAMETER and self._peek(1).text == "=":
                 name = self._advance().text
                 self._advance()
+            if self._current().text.upper() == "DEFAULT":
+                self._fail("Argumento DEFAULT em EXEC não é suportado")
             value = self._parse_expression()
             output = self._parse_output_mode()
             if output and not isinstance(value, ast.ParameterReference):
@@ -1025,6 +1042,9 @@ class Parser:
         self._advance()
         self._expect("(")
         data_type = self._parse_data_type()
+        if data_type.name == "BIT":
+            # SQL Server maps any non-zero value to 1; a plain cast would keep it.
+            self._fail_at("CONVERT para BIT não é suportado", data_type.position)
         self._expect(",")
         expression = self._parse_expression()
         if self._current().text == ",":

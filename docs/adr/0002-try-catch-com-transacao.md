@@ -20,6 +20,8 @@ em `BEGIN … EXCEPTION WHEN OTHERS THEN … END`. Ele descarta `BEGIN TRANSACTI
 
 Um `BEGIN TRY` **sem** transação só é aceito se não alterar dados. No SQL Server, cada comando que já rodou fica confirmado quando um comando seguinte falha, e o bloco `EXCEPTION` desfaria todos.
 
+Dentro de um `BEGIN TRY` com transação, `RETURN` é rejeitado, porque no SQL Server deixaria a transação aberta. `SELECT` de resultado só é aceito depois do `COMMIT`: antes dele, as linhas chegariam a quem chama mesmo que um erro posterior desfizesse o trabalho.
+
 Fora desse padrão, comandos de transação, `@@TRANCOUNT` e DML dentro do CATCH são rejeitados. O motivo da proibição de DML no CATCH: no SQL Server o DML depois do `ROLLBACK` é confirmado mesmo que o erro seja repassado, enquanto no PostgreSQL o `RAISE;` desfaz esse DML junto com a transação de quem chama.
 
 ## Consequências

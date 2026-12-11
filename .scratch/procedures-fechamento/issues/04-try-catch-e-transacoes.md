@@ -8,7 +8,8 @@ Exige uma decisão de arquitetura (ADR). O PL/pgSQL não permite `COMMIT` dentro
 
 - [x] ADR registrado com a semântica escolhida para `TRY/CATCH`, `BEGIN TRAN`/`COMMIT`/`ROLLBACK`, `@@TRANCOUNT` e `SET XACT_ABORT ON`.
 - [x] `THROW;` sem argumentos repassa o erro original (`RAISE;`).
-- [x] Os testes cobrem o caminho de sucesso e o de erro, com o estado dos dados depois de cada um.
+- [x] Os testes cobrem a conversão do caminho de sucesso e do de erro.
+- [ ] Verificar o estado dos dados depois de cada caminho executando no PostgreSQL (não feito).
 
 ## Comments
 
