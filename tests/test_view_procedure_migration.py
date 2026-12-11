@@ -18,7 +18,7 @@ class MemorySource:
                 "good_view": "CREATE VIEW dbo.GoodView AS SELECT id FROM dbo.Item",
             },
             ObjectKind.PROCEDURE: {
-                "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN SELECT 1; END",
+                "unsupported_proc": "CREATE PROCEDURE dbo.Unsupported AS BEGIN EXEC dbo.Other; END",
                 "db_error_proc": "CREATE PROCEDURE dbo.db_error_proc AS BEGIN END",
                 "good_proc": "CREATE PROCEDURE dbo.GoodProc AS BEGIN END",
                 "already_proc": "CREATE PROCEDURE dbo.already_proc AS BEGIN END",
@@ -178,7 +178,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         self.assertIn('CREATE VIEW "app"."db_error_view"', result.view_migrations[1].sql)
         self.assertIn("view creation failed", result.view_migrations[1].error)
         self.assertIsNone(result.procedure_migrations[0].sql)
-        self.assertIn("comandos ainda não é suportado", result.procedure_migrations[0].error)
+        self.assertIn("Comando ainda não é suportado", result.procedure_migrations[0].error)
         self.assertIn('CREATE PROCEDURE "app"."db_error_proc"', result.procedure_migrations[1].sql)
         self.assertIn("procedure creation failed", result.procedure_migrations[1].error)
 

@@ -53,7 +53,19 @@ postgres_sql = transpile_sql(
 )
 ```
 
-The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, and `INNER JOIN`/`LEFT JOIN`; and Procedures with local variables, conditional blocks, and single-row `INSERT`, `UPDATE`, and `DELETE` statements. Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
+The parser converts scalar Functions with expressions, local variables, assignments, nested `IF` blocks, and `RETURN`; Views with `CASE`, null checks, aliases, `INNER JOIN`/`LEFT JOIN`, and grouping; and Procedures with local variables, conditional blocks, `INSERT`, `UPDATE`, `DELETE`, temporary tables, `INSERT ... SELECT`, and ordered result queries. `SET NOCOUNT ON` is ignored and supported `THROW` statements become PostgreSQL exceptions. Each result set from a Procedure is exposed through an `OUT refcursor`; call it in a transaction, fetch each cursor, then commit:
+
+```sql
+BEGIN;
+CALL "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31', NULL);
+FETCH ALL FROM "resultado";
+CLOSE "resultado";
+COMMIT;
+```
+
+For multiple result sets, pass one `NULL` per output cursor and fetch/close each cursor opened by the selected control-flow path; unused cursor outputs can be `NULL`.
+
+Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
 
 Run the automated tests with:
 

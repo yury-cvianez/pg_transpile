@@ -166,6 +166,73 @@ END;
 $procedure$;''',
         )
 
+    def test_converts_procedure_with_temp_table_insert_select_and_result_cursor(self):
+        source = """CREATE PROCEDURE dbo.RelatorioVendasClientes
+(
+    @DataInicial DATE,
+    @DataFinal DATE
+)
+AS
+BEGIN
+    SET NOCOUNT ON;
+    IF @DataInicial > @DataFinal
+    BEGIN
+        THROW 50001, 'Data inicial maior que a data final.', 1;
+    END;
+    CREATE TABLE #Relatorio
+    (
+        IdCliente INT,
+        Nome VARCHAR(100),
+        Cidade VARCHAR(100),
+        QuantidadeVendas INT,
+        TotalVendido DECIMAL(10,2)
+    );
+    INSERT INTO #Relatorio
+    (
+        IdCliente,
+        Nome,
+        Cidade,
+        QuantidadeVendas,
+        TotalVendido
+    )
+    SELECT
+        C.IdCliente,
+        C.Nome,
+        C.Cidade,
+        COUNT(V.IdVenda),
+        SUM(V.Valor)
+    FROM Clientes C
+    INNER JOIN Vendas V ON C.IdCliente = V.IdCliente
+    WHERE V.DataVenda BETWEEN @DataInicial AND @DataFinal
+      AND V.Status = 'Concluída'
+    GROUP BY C.IdCliente, C.Nome, C.Cidade;
+    SELECT
+        ROW_NUMBER() OVER (ORDER BY TotalVendido DESC) AS Ranking,
+        IdCliente,
+        Nome,
+        Cidade,
+        QuantidadeVendas,
+        TotalVendido
+    FROM #Relatorio
+    ORDER BY TotalVendido DESC;
+    DROP TABLE #Relatorio;
+END;
+GO"""
+
+        converted = transpile_sql(source)
+
+        self.assertIn('CREATE PROCEDURE "dbo"."RelatorioVendasClientes"', converted)
+        self.assertIn('OUT "resultado" REFCURSOR', converted)
+        self.assertIn("RAISE SQLSTATE '50001'", converted)
+        self.assertIn('DROP TABLE IF EXISTS pg_temp."Relatorio";', converted)
+        self.assertIn('CREATE TEMP TABLE "Relatorio"', converted)
+        self.assertIn('INSERT INTO "Relatorio" ("IdCliente", "Nome", "Cidade", "QuantidadeVendas", "TotalVendido")', converted)
+        self.assertIn('OPEN "resultado" FOR\n    SELECT row_number()', converted)
+        self.assertIn('"resultado" := \'resultado\';', converted)
+        self.assertIn('ORDER BY "TotalVendido" DESC', converted)
+        self.assertNotIn("NOCOUNT", converted)
+        self.assertNotIn('DROP TABLE "Relatorio"', converted)
+
     def test_maps_tsql_bit_to_numeric_flag_type(self):
         source = "CREATE FUNCTION dbo.IsActive() RETURNS BIT AS BEGIN RETURN 1; END"
 
@@ -182,6 +249,23 @@ SELECT id, name FROM dbo.Customer WHERE active = 1;"""
 SELECT "id", "name"
 FROM "dbo"."Customer"
 WHERE "active" = 1;''',
+        )
+
+    def test_converts_between_expression_in_view_and_function(self):
+        view = "CREATE VIEW dbo.v AS SELECT id FROM dbo.Item WHERE id BETWEEN 1 AND 3;"
+        function = (
+            "CREATE FUNCTION dbo.IsSmall(@value INT) RETURNS BIT AS BEGIN "
+            "RETURN CASE WHEN @value BETWEEN 1 AND 3 THEN 1 ELSE 0 END; END"
+        )
+
+        self.assertEqual(
+            transpile_sql(view),
+            'CREATE VIEW "dbo"."v" AS\n'
+            'SELECT "id"\nFROM "dbo"."Item"\nWHERE "id" BETWEEN 1 AND 3;',
+        )
+        self.assertIn(
+            'CASE WHEN "value" BETWEEN 1 AND 3 THEN 1 ELSE 0 END',
+            transpile_sql(function),
         )
 
     def test_converts_view_with_grouped_aggregates_and_window_function(self):
@@ -276,6 +360,33 @@ FROM "app"."Customer";''',
             transpile_sql("CREATE VIEW dbo.v AS SELECT missing.id FROM dbo.Item AS i;")
         with self.assertRaisesRegex(TranspileError, "Alias de tabela não declarado: Item"):
             transpile_sql("CREATE VIEW dbo.v AS SELECT Item.id FROM dbo.Item AS i;")
+        with self.assertRaisesRegex(TranspileError, "Alias de tabela não declarado: missing"):
+            transpile_sql(
+                "CREATE VIEW dbo.v AS SELECT id FROM dbo.Item i "
+                "WHERE missing.id BETWEEN 1 AND 2;"
+            )
+
+    def test_procedure_returns_one_cursor_for_mutually_exclusive_queries(self):
+        source = (
+            "CREATE PROCEDURE dbo.Choose(@value INT) AS BEGIN "
+            "IF @value > 0 SELECT 1 AS result; ELSE SELECT 2 AS result; END"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertEqual(converted.count('OUT "resultado" REFCURSOR'), 1)
+        self.assertEqual(converted.count('OPEN "resultado" FOR'), 2)
+
+    def test_procedure_returns_one_cursor_per_sequential_result_set(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.TwoResults AS BEGIN "
+            "SELECT 1 AS first_result; SELECT 2 AS second_result; END"
+        )
+
+        self.assertIn('OUT "resultado" REFCURSOR', converted)
+        self.assertIn('OUT "resultado_2" REFCURSOR', converted)
+        self.assertIn('OPEN "resultado" FOR', converted)
+        self.assertIn('OPEN "resultado_2" FOR', converted)
 
     def test_rejects_function_dml_and_procedure_value_return(self):
         with self.assertRaisesRegex(TranspileError, "DML em Function não é suportado"):
@@ -347,9 +458,9 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
             transpile_sql(source)
 
     def test_rejects_procedure_body_with_untranslated_statement(self):
-        source = "CREATE PROCEDURE dbo.Refresh AS BEGIN SELECT 1; END"
+        source = "CREATE PROCEDURE dbo.Refresh AS BEGIN EXEC dbo.RefreshOther; END"
 
-        with self.assertRaisesRegex(TranspileError, "comandos ainda não é suportado"):
+        with self.assertRaisesRegex(TranspileError, "Comando ainda não é suportado"):
             transpile_sql(source)
 
     def test_rejects_create_or_alter_without_partial_sql(self):

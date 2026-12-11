@@ -7,7 +7,7 @@ from .lexer import Token, TokenKind, tokenize
 
 _STRUCTURAL_KEYWORDS = {
     "ALTER", "AS", "BEGIN", "CASE", "CREATE", "DECLARE", "DELETE", "ELSE", "END",
-    "FROM", "FUNCTION", "GROUP", "BY", "ORDER", "OVER", "ASC", "DESC",
+    "FROM", "FUNCTION", "GROUP", "BY", "ORDER", "OVER", "ASC", "DESC", "BETWEEN",
     "IF", "INNER", "INSERT", "INTO", "JOIN", "LEFT", "NOT",
     "NULL", "ON", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "THEN",
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
@@ -39,6 +39,7 @@ class Parser:
         else:
             self._fail("Esperado FUNCTION, VIEW ou PROCEDURE", kind)
         self._match(";")
+        self._match("GO")
         self._expect_kind(TokenKind.EOF, "Há sintaxe adicional após a definição")
         return definition
 
@@ -76,6 +77,11 @@ class Parser:
             self._match(";")
             return ast.Return(value)
         if self._match("SET"):
+            if self._match("NOCOUNT"):
+                if not (self._match("ON") or self._match("OFF")):
+                    self._fail("SET NOCOUNT exige ON ou OFF")
+                self._match(";")
+                return ast.NoOp()
             target = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após SET")
             self._expect("=")
             value = self._parse_expression()
@@ -83,16 +89,73 @@ class Parser:
             return ast.Assignment(ast.ParameterReference(target.text, target.start), value)
         if self._match("IF"):
             return self._parse_conditional()
+        if self._match("THROW"):
+            error_number = self._expect_kind(
+                TokenKind.NUMBER, "THROW exige número de erro constante suportado"
+            )
+            if "." in error_number.text:
+                self._fail("Número do THROW deve ser inteiro", error_number)
+            self._expect(",")
+            message = self._parse_expression()
+            self._expect(",")
+            state = self._expect_kind(TokenKind.NUMBER, "THROW exige estado inteiro")
+            if "." in state.text:
+                self._fail("Estado do THROW deve ser inteiro", state)
+            self._expect(";")
+            return ast.Throw(int(error_number.text), message, int(state.text))
+        if self._match("CREATE"):
+            self._expect("TABLE")
+            table = self._parse_identifier()
+            if (
+                len(table.parts) != 1
+                or not table.parts[0].startswith("#")
+                or table.parts[0].startswith("##")
+            ):
+                self._fail("Somente CREATE TABLE de tabela temporária é suportado")
+            self._expect("(")
+            columns = []
+            while True:
+                column = self._parse_identifier()
+                data_type = self._parse_data_type()
+                nullable = True
+                if self._match("NOT"):
+                    self._expect("NULL")
+                    nullable = False
+                else:
+                    self._match("NULL")
+                columns.append(ast.ColumnDefinition(column, data_type, nullable))
+                if self._match(")"):
+                    break
+                self._expect(",")
+            self._expect(";")
+            return ast.CreateTempTable(table, tuple(columns))
+        if self._match("DROP"):
+            self._expect("TABLE")
+            table = self._parse_identifier()
+            self._expect(";")
+            return ast.DropTable(table)
+        if self._current().text.upper() == "SELECT":
+            query = self._parse_select(allow_order_by=True)
+            self._expect(";")
+            return ast.Query(query)
         if self._match("INSERT"):
             self._expect("INTO")
             table = self._parse_identifier()
-            columns = self._parse_identifier_list()
-            self._expect("VALUES")
-            values = self._parse_expression_list()
+            columns = self._parse_identifier_list() if self._current().text == "(" else ()
+            values = ()
+            query = None
+            if self._match("VALUES"):
+                values = self._parse_expression_list()
+            elif self._current().text.upper() == "SELECT":
+                query = self._parse_select(allow_order_by=True)
+            else:
+                self._fail("Esperado VALUES ou SELECT após INSERT")
             self._expect(";")
-            if len(columns) != len(values):
+            if query is None and len(columns) != len(values):
                 self._fail("INSERT deve ter a mesma quantidade de colunas e valores")
-            return ast.Insert(table, columns, values)
+            if query is not None and columns and len(columns) != len(query.items):
+                self._fail("INSERT e SELECT devem ter a mesma quantidade de colunas")
+            return ast.Insert(table, columns, values, query)
         if self._match("UPDATE"):
             table = self._parse_identifier()
             self._expect("SET")
@@ -227,10 +290,6 @@ class Parser:
         self._inside_procedure = True
         statements = []
         while self._current().text.upper() != "END":
-            if self._current().text.upper() not in {
-                "RETURN", "SET", "IF", "INSERT", "UPDATE", "DELETE"
-            }:
-                self._fail("Corpo de Procedure com comandos ainda não é suportado")
             statements.append(self._parse_statement())
         self._expect("END")
         self._inside_procedure = False
@@ -285,6 +344,10 @@ class Parser:
             if expression.window_order is not None:
                 for item in expression.window_order:
                     self._validate_expression_qualifiers(item.expression, qualifiers)
+        elif isinstance(expression, ast.BetweenExpression):
+            self._validate_expression_qualifiers(expression.expression, qualifiers)
+            self._validate_expression_qualifiers(expression.lower, qualifiers)
+            self._validate_expression_qualifiers(expression.upper, qualifiers)
         elif isinstance(expression, ast.IsNull):
             self._validate_expression_qualifiers(expression.expression, qualifiers)
         elif isinstance(expression, ast.CaseExpression):
@@ -358,7 +421,7 @@ class Parser:
                 self._expect(",")
         return ast.DataType(token.text.upper(), tuple(arguments), token.start)
 
-    def _parse_select(self) -> ast.SelectStatement:
+    def _parse_select(self, *, allow_order_by: bool = False) -> ast.SelectStatement:
         self._expect("SELECT")
         items = []
         while True:
@@ -398,7 +461,26 @@ class Parser:
             while self._match(","):
                 expressions.append(self._parse_expression())
             group_by = tuple(expressions)
-        return ast.SelectStatement(tuple(items), source, tuple(joins), predicate, group_by)
+        order_by = ()
+        if self._match("ORDER"):
+            if not allow_order_by:
+                self._fail("ORDER BY fora de Procedure não é suportado")
+            self._expect("BY")
+            ordering = []
+            while True:
+                expression = self._parse_expression()
+                direction = None
+                if self._match("ASC"):
+                    direction = "ASC"
+                elif self._match("DESC"):
+                    direction = "DESC"
+                ordering.append(ast.OrderByItem(expression, direction))
+                if not self._match(","):
+                    break
+            order_by = tuple(ordering)
+        return ast.SelectStatement(
+            tuple(items), source, tuple(joins), predicate, group_by, order_by
+        )
 
     def _parse_table_reference(self) -> ast.TableReference:
         name = self._parse_identifier()
@@ -413,6 +495,13 @@ class Parser:
         left = self._parse_primary()
         while True:
             operator = self._current().text.upper()
+            if operator == "BETWEEN" and 3 >= minimum_precedence:
+                self._advance()
+                lower = self._parse_expression(4)
+                self._expect("AND")
+                upper = self._parse_expression(4)
+                left = ast.BetweenExpression(left, lower, upper)
+                continue
             if operator == "IS" and 3 >= minimum_precedence:
                 self._advance()
                 negated = self._match("NOT")

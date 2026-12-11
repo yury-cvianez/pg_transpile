@@ -12,6 +12,7 @@ BINARY_PRECEDENCE = {
     "<>": 3,
     "!=": 3,
     "<": 3,
+    "BETWEEN": 3,
     ">": 3,
     "<=": 3,
     ">=": 3,
@@ -75,6 +76,13 @@ class BinaryExpression:
 
 
 @dataclass(frozen=True)
+class BetweenExpression:
+    expression: Expression
+    lower: Expression
+    upper: Expression
+
+
+@dataclass(frozen=True)
 class FunctionCall:
     name: Identifier
     arguments: tuple[Expression, ...]
@@ -112,6 +120,7 @@ Expression = (
     | ParameterReference
     | UnaryExpression
     | BinaryExpression
+    | BetweenExpression
     | FunctionCall
     | IsNull
     | CaseExpression
@@ -133,6 +142,7 @@ class SelectStatement:
     joins: tuple[Join, ...] = ()
     predicate: Expression | None = None
     group_by: tuple[Expression, ...] = ()
+    order_by: tuple[OrderByItem, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -181,10 +191,41 @@ class Declaration:
 
 
 @dataclass(frozen=True)
+class NoOp:
+    """A supported source command with no PostgreSQL equivalent."""
+
+
+@dataclass(frozen=True)
+class Throw:
+    error_number: int
+    message: Expression
+    state: int
+
+
+@dataclass(frozen=True)
+class ColumnDefinition:
+    name: Identifier
+    data_type: DataType
+    nullable: bool = True
+
+
+@dataclass(frozen=True)
+class CreateTempTable:
+    table: Identifier
+    columns: tuple[ColumnDefinition, ...]
+
+
+@dataclass(frozen=True)
+class DropTable:
+    table: Identifier
+
+
+@dataclass(frozen=True)
 class Insert:
     table: Identifier
     columns: tuple[Identifier, ...]
-    values: tuple[Expression, ...]
+    values: tuple[Expression, ...] = ()
+    query: SelectStatement | None = None
 
 
 @dataclass(frozen=True)
@@ -200,7 +241,15 @@ class Delete:
     predicate: Expression | None = None
 
 
-Statement = Assignment | Conditional | Return | Declaration | Insert | Update | Delete
+@dataclass(frozen=True)
+class Query:
+    select: SelectStatement
+
+
+Statement = (
+    Assignment | Conditional | Return | Declaration | NoOp | Throw | CreateTempTable
+    | DropTable | Insert | Update | Delete | Query
+)
 
 
 @dataclass(frozen=True)
