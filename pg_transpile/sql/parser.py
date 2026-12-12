@@ -363,11 +363,31 @@ class Parser:
         rethrows = bool(catch_statements) and isinstance(
             catch_statements[-1], (ast.Rethrow, ast.Throw)
         )
-        transactional = bool(try_statements) and isinstance(
-            try_statements[0], ast.BeginTransaction
+        begin = next(
+            (
+                index
+                for index, statement in enumerate(try_statements)
+                if isinstance(statement, ast.BeginTransaction)
+            ),
+            None,
         )
+        transactional = begin is not None
         if transactional:
-            body = try_statements[1:]
+            # Validation before BEGIN TRANSACTION (IF ... THROW, SET) changes
+            # nothing a rollback would keep, so the EXCEPTION block covers it.
+            prefix = try_statements[:begin]
+            if self._contains(
+                prefix,
+                lambda statement: isinstance(
+                    statement, (*ast.DATA_CHANGING_STATEMENTS, ast.Query)
+                ),
+            ):
+                self._fail_at(
+                    "Antes de BEGIN TRANSACTION no BEGIN TRY, só é suportado comando que "
+                    "não altera dados nem retorna resultado",
+                    try_statements[begin].position,
+                )
+            body = try_statements[begin + 1 :]
             commits = [
                 index
                 for index, statement in enumerate(body)
@@ -382,6 +402,13 @@ class Parser:
             # after COMMIT only statements that change no data (ADR 0002).
             if any(
                 not isinstance(statement, (ast.Query, ast.NoOp, ast.Assignment, ast.Declaration))
+                # A #table dropped after COMMIT: with a CATCH that rethrows, the
+                # routine ends with an error and the #table dies either way.
+                and not (
+                    rethrows
+                    and isinstance(statement, ast.DropTable)
+                    and statement.table.parts[-1].startswith("#")
+                )
                 for statement in body[commits[0] + 1 :]
             ):
                 self._fail_at(
@@ -391,7 +418,7 @@ class Parser:
             if self._contains_statement(body, ast.Return):
                 # SQL Server would leave the transaction open on that path.
                 self._fail_at("RETURN dentro de BEGIN TRY com transação não é suportado", start.start)
-            before_commit = body[: commits[0]]
+            before_commit = prefix + body[: commits[0]]
             try_statements = before_commit + body[commits[0] + 1 :]
         else:
             before_commit = try_statements

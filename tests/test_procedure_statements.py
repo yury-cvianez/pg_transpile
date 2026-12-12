@@ -522,6 +522,38 @@ class TryCatchTests(unittest.TestCase):
 
         self.assertIn('        DELETE FROM "dbo"."T";\n        "p"."n" := 1;\n', converted)
 
+    def test_validation_before_begin_transaction_stays_inside_the_exception_block(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY IF @n IS NULL THROW 51101, 'n vazio', 1; "
+                "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT TRANSACTION; END TRY "
+                "BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK; THROW; END CATCH",
+                "@n INT OUTPUT",
+            )
+        )
+
+        self.assertRegex(
+            converted,
+            r'    BEGIN\n        IF "p"."n" IS NULL THEN\n(.*\n)*?'
+            r'        DELETE FROM "dbo"."T";\n    EXCEPTION WHEN OTHERS THEN\n        RAISE;',
+        )
+
+    def test_temp_table_drop_after_commit(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY BEGIN TRANSACTION; CREATE TABLE #t (a INT); "
+                "INSERT INTO #t (a) SELECT a FROM dbo.T; COMMIT TRANSACTION; "
+                "SELECT a FROM #t; DROP TABLE #t; END TRY "
+                "BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK; THROW; END CATCH",
+                "@n INT OUTPUT",
+            )
+        )
+
+        # The result cursor still reads #t after the routine returns, so the
+        # table is dropped at commit instead (ON COMMIT DROP).
+        self.assertIn('CREATE TEMP TABLE "t" ("a" INTEGER) ON COMMIT DROP;', converted)
+        self.assertNotIn('DROP TABLE "t";', converted)
+
     def test_try_without_transaction_with_temp_tables_and_results_when_catch_rethrows(self):
         converted = transpile_sql(
             procedure(
@@ -559,7 +591,13 @@ class TryCatchTests(unittest.TestCase):
         rollback = "BEGIN CATCH ROLLBACK; END CATCH"
         cases = {
             "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT;": "Controle de transação só é suportado",
-            f"BEGIN TRY DELETE FROM dbo.T; {tran} END TRY {rollback}": "Controle de transação só é suportado",
+            f"BEGIN TRY DELETE FROM dbo.T; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
+            f"BEGIN TRY SELECT 1 AS a INTO #t; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
+            f"BEGIN TRY SELECT 1 AS a; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
+            f"BEGIN TRY {tran} DROP TABLE dbo.U; END TRY {rollback}": "Após COMMIT, só SELECT",
+            # Without THROW the routine goes on, and PostgreSQL would undo the drop.
+            f"BEGIN TRY {tran} DROP TABLE #t; END TRY {rollback}": "Após COMMIT, só SELECT",
+            f"BEGIN TRY {tran} INSERT INTO #t (a) VALUES (1); END TRY BEGIN CATCH ROLLBACK; THROW; END CATCH": "Após COMMIT, só SELECT",
             f"BEGIN TRY BEGIN TRANSACTION; DELETE FROM dbo.T; END TRY {rollback}": "exige um COMMIT",
             f"BEGIN TRY BEGIN TRANSACTION; IF @n = 1 COMMIT; END TRY {rollback}": "exige um COMMIT",
             f"BEGIN TRY {tran} DELETE FROM dbo.U; END TRY {rollback}": "Após COMMIT, só SELECT",

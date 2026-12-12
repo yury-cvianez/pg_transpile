@@ -207,7 +207,7 @@ During migration, a source Procedure becomes one of three PostgreSQL objects (do
 
 - **No result `SELECT`:** a PostgreSQL Procedure, called with `CALL`. `OUTPUT` parameters become `INOUT`.
 
-`BEGIN TRY` with `BEGIN TRANSACTION ... COMMIT` and a `BEGIN CATCH` that starts with `ROLLBACK` becomes a PL/pgSQL `EXCEPTION` block. The converted Procedure does not commit by itself: its changes are committed by the caller's transaction (docs/adr/0002). An argument passed to `EXEC` without `OUTPUT` is copied first, so the called Procedure cannot change the caller's variable.
+`BEGIN TRY` with `BEGIN TRANSACTION ... COMMIT` and a `BEGIN CATCH` that starts with `ROLLBACK` becomes a PL/pgSQL `EXCEPTION` block. Before `BEGIN TRANSACTION` the `TRY` may hold commands that change no data (such as `IF ... THROW` validation); after `COMMIT`, besides result `SELECT`s and `SET`, a `DROP TABLE #t` is accepted when the `CATCH` ends with `THROW`. The converted Procedure does not commit by itself: its changes are committed by the caller's transaction (docs/adr/0002). An argument passed to `EXEC` without `OUTPUT` is copied first, so the called Procedure cannot change the caller's variable.
 
 Mutually exclusive result queries (in `IF`/`ELSE` branches) count as one result set and must have compatible output columns.
 
