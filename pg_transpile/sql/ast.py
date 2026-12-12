@@ -218,6 +218,16 @@ class SelectStatement:
     ctes: tuple[CommonTableExpression, ...] = ()
     distinct: bool = False
     top: Top | None = None  # None also for TOP 100 PERCENT: every row
+    # UNION [ALL] / EXCEPT / INTERSECT, left to right (INTERSECT binds first in
+    # both databases). ``top`` limits only this first branch; ``order_by``,
+    # with set operations, orders the whole result.
+    set_operations: tuple["SetOperation", ...] = ()
+
+
+@dataclass(frozen=True)
+class SetOperation:
+    operator: str  # UNION, UNION ALL, EXCEPT or INTERSECT
+    query: SelectStatement
 
 
 @dataclass(frozen=True)
@@ -550,6 +560,11 @@ def query_expressions(query: SelectStatement) -> tuple[Expression, ...]:
         *query.group_by,
         *(item.expression for item in query.order_by),
         query.top.count if query.top is not None else None,
+        *(
+            expression
+            for operation in query.set_operations
+            for expression in query_expressions(operation.query)
+        ),
     )
 
 

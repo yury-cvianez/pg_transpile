@@ -105,7 +105,7 @@ Read this before migrating. A created object means the definition was converted 
 
 ### Results that can differ
 
-- **Text comparison is case-sensitive.** SQL Server databases usually use a case-insensitive collation (`…_CI_AS`, or `…_CI_AI`, which also ignores accents); PostgreSQL's default collation distinguishes both, so `WHERE Status = 'cancelado'` stops matching `'CANCELADO'`. Comparisons with `VARCHAR` also stop ignoring trailing spaces (`'a' = 'a '` is true in SQL Server, false in PostgreSQL). Check filters, joins and `GROUP BY` on text columns.
+- **Text comparison is case-sensitive.** SQL Server databases usually use a case-insensitive collation (`…_CI_AS`, or `…_CI_AI`, which also ignores accents); PostgreSQL's default collation distinguishes both, so `WHERE Status = 'cancelado'` stops matching `'CANCELADO'`. Comparisons with `VARCHAR` also stop ignoring trailing spaces (`'a' = 'a '` is true in SQL Server, false in PostgreSQL). Check filters, joins, `GROUP BY`, `DISTINCT` and `UNION`/`EXCEPT`/`INTERSECT` on text columns: `'a'` and `'A'` are one row in SQL Server and two in PostgreSQL.
 - **Current time.** `GETDATE()`/`SYSDATETIME()` become `now()`, which is the start of the current transaction (it does not advance inside it) in the session's `TimeZone`, not the server's local clock. Set `TimeZone` for the application if the values must match.
 - **Dates.** The date functions assume the source's `us_english` and `DATEFIRST 7` (docs/adr/0006). `DATEADD` on a `DATE` returns a `TIMESTAMP`. `DATETIME2(7)` keeps 6 fraction digits (docs/adr/0007).
 - **Text from other types.** `CONCAT` and implicit conversions write dates and numbers in PostgreSQL's format (ISO dates), not SQL Server's default style. `CONVERT` with a style keeps SQL Server's format.
@@ -166,7 +166,7 @@ The parser converts:
 
 - **Functions:** scalar Functions with expressions, local variables, assignments, nested `IF` blocks, `WHILE` and `RETURN`. Inline table Functions (`RETURNS TABLE AS RETURN (…)`, with CTEs) become SQL table Functions whose column types are read from the SQL Server catalog (docs/adr/0010).
 - **Views:** named CTEs, `CASE`, null checks, `IN` lists, `DISTINCT`, aliases, `INNER JOIN`/`LEFT JOIN` and grouping.
-- **Any query** (Views, Functions, CTEs, subqueries and Procedure statements): `TOP n`/`TOP (expression)` becomes `LIMIT`, `TOP … WITH TIES` becomes `FETCH FIRST … ROWS WITH TIES`, and `TOP 100 PERCENT` limits nothing; `ORDER BY` is accepted wherever SQL Server accepts it (with `TOP` outside Procedure statements).
+- **Any query** (Views, Functions, CTEs, subqueries and Procedure statements): `TOP n`/`TOP (expression)` becomes `LIMIT`, `TOP … WITH TIES` becomes `FETCH FIRST … ROWS WITH TIES`, and `TOP 100 PERCENT` limits nothing; `ORDER BY` is accepted wherever SQL Server accepts it (with `TOP` outside Procedure statements). `UNION`, `UNION ALL`, `EXCEPT` and `INTERSECT` keep T-SQL's precedence (`INTERSECT` first); a `TOP` limits only its own branch, and a final `ORDER BY` orders the whole result.
 - **Procedures:**
   - Parameter defaults (`@p INT = 0`, constants only; see ADR 0004), `OUTPUT` parameters, local variables, `IF`/`WHILE` blocks and `RETURN;`.
   - `INSERT` (including `WITH ... INSERT INTO ... SELECT`), `UPDATE` (including `UPDATE alias ... FROM ... INNER JOIN` with a CTE) and `DELETE`.

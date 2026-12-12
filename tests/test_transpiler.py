@@ -1031,5 +1031,94 @@ class TopAndOrderByTests(unittest.TestCase):
                 transpile_sql(source)
 
 
+class SetOperationTests(unittest.TestCase):
+    def test_view_union_all_except_and_union(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS "
+            "WITH c AS (SELECT a FROM dbo.C) "
+            "SELECT a FROM dbo.T "
+            "UNION ALL SELECT a FROM c "
+            "EXCEPT SELECT a FROM dbo.X "
+            "UNION SELECT TOP 2 a FROM dbo.Y"
+        )
+
+        self.assertIn(
+            'WITH "c" AS (\nSELECT "a"\nFROM "dbo"."C"\n)\n'
+            'SELECT "a"\nFROM "dbo"."T"\n'
+            'UNION ALL\nSELECT "a"\nFROM "c"\n'
+            'EXCEPT\nSELECT "a"\nFROM "dbo"."X"\n'
+            'UNION\n(SELECT "a"\nFROM "dbo"."Y"\nLIMIT 2);',
+            converted,
+        )
+
+    def test_procedure_orders_the_whole_union_result(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p @n INT OUTPUT AS BEGIN "
+            "SELECT TOP 3 a FROM dbo.T UNION SELECT a FROM dbo.U ORDER BY a DESC; END"
+        )
+
+        self.assertIn(
+            '(SELECT "a"\n    FROM "dbo"."T"\n    LIMIT 3)\n    UNION\n'
+            '    SELECT "a"\n    FROM "dbo"."U"\n    ORDER BY "a" DESC;',
+            converted,
+        )
+
+    def test_top_of_the_first_branch_limits_only_that_branch(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT TOP 1 a FROM dbo.T INTERSECT SELECT a FROM dbo.U"
+        )
+
+        self.assertIn(
+            '(SELECT "a"\nFROM "dbo"."T"\nLIMIT 1)\nINTERSECT\nSELECT "a"\nFROM "dbo"."U";',
+            converted,
+        )
+
+    def test_table_function_casts_every_branch_to_the_catalog_types(self):
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.F(@n INT) RETURNS TABLE AS RETURN ("
+            "SELECT a FROM dbo.T WHERE b = @n UNION SELECT a FROM dbo.U)",
+            result_columns=(("a", "varchar(20)"),),
+        )
+
+        self.assertIn(
+            'SELECT CAST("a" AS VARCHAR(20)) AS "a"\nFROM "dbo"."T"\nWHERE "b" = "F"."n"\n'
+            'UNION\nSELECT CAST("a" AS VARCHAR(20)) AS "a"\nFROM "dbo"."U"\n$function$;',
+            converted,
+        )
+
+    def test_union_branches_are_dependencies_and_see_the_ctes(self):
+        source = read_source_object(
+            "CREATE VIEW dbo.v AS WITH c AS (SELECT a FROM dbo.C) "
+            "SELECT a FROM c UNION SELECT a FROM dbo.U"
+        )
+
+        self.assertEqual({dependency.name for dependency in source.dependencies}, {"C", "U"})
+
+    def test_procedure_result_union_types_inferred_from_every_branch(self):
+        procedure = (
+            "CREATE PROCEDURE dbo.p AS BEGIN CREATE TABLE #a (x INT); CREATE TABLE #b (x {type}); "
+            "SELECT x FROM #a UNION ALL SELECT x FROM #b; END"
+        )
+
+        converted = transpile_sql(procedure.format(type="INT"))
+        self.assertIn('RETURNS TABLE ("x" INTEGER)', converted)
+        with self.assertRaisesRegex(TranspileError, "ramos do UNION"):
+            transpile_sql(procedure.format(type="VARCHAR(10)"))
+
+    def test_rejects_set_operation_in_assignment_and_unknown_branch_alias(self):
+        cases = {
+            "CREATE PROCEDURE dbo.p @v INT OUTPUT AS BEGIN "
+            "SELECT @v = a FROM dbo.T UNION SELECT a FROM dbo.U; END": "atribuição",
+            "CREATE VIEW dbo.v AS SELECT T.a FROM dbo.T T UNION SELECT T.a FROM dbo.U U":
+                "Alias de tabela não declarado: T",
+            # Rejected by SQL Server too: the ORDER BY is the whole result's.
+            "CREATE VIEW dbo.v AS SELECT TOP 3 a FROM dbo.T UNION SELECT a FROM dbo.U ORDER BY a":
+                "ORDER BY sem TOP",
+        }
+        for source, message in cases.items():
+            with self.subTest(source=source), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(source)
+
+
 if __name__ == "__main__":
     unittest.main()

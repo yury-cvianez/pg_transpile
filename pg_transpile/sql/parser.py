@@ -15,6 +15,7 @@ _STRUCTURAL_KEYWORDS = {
 _DISTINCT_AGGREGATES = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
 _LOCK_HINTS = frozenset({"UPDLOCK", "HOLDLOCK", "ROWLOCK"})
 _SELECT_ITEM_ENDS = frozenset({",", "FROM", "INTO", ";", ")", "END", ""})
+_SET_OPERATORS = frozenset({"UNION", "EXCEPT", "INTERSECT"})
 
 
 class Parser:
@@ -810,6 +811,10 @@ class Parser:
         qualifiers.update(known_ctes)
         qualifiers.update(outer_qualifiers or ())
 
+        for operation in query.set_operations:
+            # Each branch has its own FROM; it sees the same CTEs.
+            self._validate_query_qualifiers(operation.query, known_ctes, outer_qualifiers)
+
         expressions = [item.expression for item in query.items]
         expressions.extend(query.group_by)
         expressions.extend(join.condition for join in query.joins)
@@ -959,7 +964,10 @@ class Parser:
         assignment_targets: list[ast.ParameterReference] | None = None,
         into_targets: list[ast.Identifier] | None = None,
         ctes: list[ast.CommonTableExpression] | None = None,
+        set_operation_branch: bool = False,
     ) -> ast.SelectStatement:
+        """A SELECT; a ``set_operation_branch`` ends before the next UNION,
+        EXCEPT or INTERSECT and before the ORDER BY of the whole result."""
         ctes = list(ctes or ())
         if not ctes and self._match("WITH"):
             ctes = self._parse_ctes(allow_order_by)
@@ -1026,11 +1034,29 @@ class Parser:
             while self._match(","):
                 expressions.append(self._parse_expression())
             group_by = tuple(expressions)
+        if set_operation_branch:
+            return ast.SelectStatement(
+                tuple(items), source, tuple(joins), predicate, group_by, distinct=distinct, top=top
+            )
+        set_operations = []
+        while self._current().text.upper() in _SET_OPERATORS:
+            if assignment_targets is not None:
+                self._fail("UNION, EXCEPT ou INTERSECT em SELECT de atribuição não é suportado")
+            operator = self._advance().text.upper()
+            if operator == "UNION" and self._match("ALL"):
+                operator = "UNION ALL"
+            if self._match("("):
+                branch = self._parse_select()
+                self._expect(")")
+            else:
+                branch = self._parse_select(set_operation_branch=True)
+            set_operations.append(ast.SetOperation(operator, branch))
         order_by = ()
         if self._match("ORDER"):
-            if not allow_order_by and not has_top:
+            if not allow_order_by and not (has_top and not set_operations):
                 # SQL Server itself only allows it with TOP in a View, Function,
-                # CTE or subquery.
+                # CTE or subquery; after UNION it orders the whole result,
+                # which a branch's TOP does not cover.
                 self._fail("ORDER BY sem TOP só é suportado em comando de Procedure")
             self._expect("BY")
             ordering = []
@@ -1057,6 +1083,7 @@ class Parser:
             tuple(ctes),
             distinct,
             top,
+            tuple(set_operations),
         )
 
     def _parse_top(self) -> tuple[ast.Top | None, bool]:

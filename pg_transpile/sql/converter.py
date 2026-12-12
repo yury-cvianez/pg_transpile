@@ -329,6 +329,17 @@ def _procedure_as_function(
         columns = _metadata_result_columns(result_metadata, queries, source)
     else:
         columns = _infer_procedure_result_columns(definition, queries[0], source)
+        for query in queries:
+            for operation in query.set_operations:
+                # Every branch is cast to the result types: a narrower guess
+                # from one branch would truncate another branch's values.
+                if _infer_procedure_result_columns(definition, operation.query, source) != columns:
+                    raise TranspileError(
+                        "Os ramos do UNION têm tipos de resultado diferentes; "
+                        "são necessários os metadados SQL Server",
+                        source,
+                        0,
+                    )
         for query in queries[1:]:
             branch_columns = _infer_procedure_result_columns(definition, query, source)
             if branch_columns != columns:
@@ -1167,6 +1178,44 @@ def _select(
             )
             for expression in query.group_by
         )
+    limit = ""
+    if query.top is not None:
+        count = _expression(
+            query.top.count,
+            source,
+            variable_names=variable_names,
+            source_schema=source_schema,
+            target_schema=target_schema,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+        )
+        if query.top.with_ties:
+            limit = f"\nFETCH FIRST {count} ROWS WITH TIES"
+        else:
+            limit = f"\nLIMIT {count}"
+    if query.set_operations:
+        # TOP limits only the first branch: PostgreSQL needs it parenthesized.
+        first = result.removeprefix(cte_clause)
+        result = cte_clause + (f"({first}{limit})" if limit else first)
+        limit = ""
+        for operation in query.set_operations:
+            branch = operation.query
+            rendered = _select(
+                branch,
+                source,
+                source_schema,
+                target_schema,
+                variable_names=variable_names,
+                variable_qualifier=variable_qualifier,
+                variable_renames=variable_renames,
+                local_variable_names=local_variable_names,
+                cte_names=visible_cte_names,
+                result_columns=result_columns,
+            )
+            if branch.top or branch.order_by or branch.set_operations or branch.ctes:
+                rendered = f"({rendered})"
+            result += f"\n{operation.operator}\n{rendered}"
     if query.order_by:
         result += "\nORDER BY " + ", ".join(
             _expression(
@@ -1181,22 +1230,7 @@ def _select(
             ) + (f" {item.direction}" if item.direction else "")
             for item in query.order_by
         )
-    if query.top is not None:
-        count = _expression(
-            query.top.count,
-            source,
-            variable_names=variable_names,
-            source_schema=source_schema,
-            target_schema=target_schema,
-            variable_qualifier=variable_qualifier,
-            variable_renames=variable_renames,
-            local_variable_names=local_variable_names,
-        )
-        if query.top.with_ties:
-            result += f"\nFETCH FIRST {count} ROWS WITH TIES"
-        else:
-            result += f"\nLIMIT {count}"
-    return result
+    return result + limit
 
 
 def _bind_subquery_ctes(node, cte_names: frozenset[str]):
