@@ -7,16 +7,7 @@ from typing import ContextManager, Protocol, Sequence
 
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
-from .sql import ast
-from .sql.converter import postgres_data_type, procedure_converts_to_function
-from .sql.parser import parse
-from .transpiler import transpile_sql
-
-
-class ObjectKind(Enum):
-    FUNCTION = "Function"
-    VIEW = "View"
-    PROCEDURE = "Procedure"
+from .transpiler import ObjectKind, read_source_object
 
 
 @dataclass(frozen=True)
@@ -150,34 +141,23 @@ def _migrate_objects(
         converted_sql = None
         target_kind = kind
         try:
-            definition = None
-            argument_types: tuple[str, ...] = ()
-            result_columns: tuple[tuple[str, str], ...] | None = None
-            if kind is ObjectKind.PROCEDURE:
-                definition = _object_definition(source, kind, name)
-                if not definition:
-                    raise MigrationError(
-                        f"A definição T-SQL da {kind.value} não está disponível."
-                    )
-                parsed = parse(definition)
-                if not isinstance(parsed, ast.ProcedureDefinition):
-                    raise MigrationError(
-                        f"A definição de '{name}' não é uma Procedure T-SQL."
-                    )
-                argument_types = tuple(
-                    postgres_data_type(parameter.data_type, definition)
-                    for parameter in parsed.parameters
+            # A Function or View keeps its kind, so an existing one is skipped
+            # without reading its definition. A Procedure's Objeto de destino
+            # (kind and signature) is only known after reading it (ADR 0003).
+            if kind is not ObjectKind.PROCEDURE and _object_exists(target, kind, name):
+                results.append(
+                    ObjectMigrationResult(name, MigrationStatus.SKIPPED, target_kind=kind)
                 )
-                if procedure_converts_to_function(parsed):
-                    target_kind = ObjectKind.FUNCTION
-            if _object_exists(
-                target,
-                target_kind,
-                name,
-                argument_types,
-                function_signature=(
-                    kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION
-                ),
+                continue
+            definition = _object_definition(source, kind, name)
+            if not definition:
+                raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
+            source_object = read_source_object(definition)
+            if source_object.source_kind is not kind:
+                raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
+            target_kind = source_object.target_kind
+            if kind is ObjectKind.PROCEDURE and _object_exists(
+                target, target_kind, name, source_object.target_argument_types
             ):
                 results.append(
                     ObjectMigrationResult(
@@ -185,22 +165,15 @@ def _migrate_objects(
                     )
                 )
                 continue
-            if kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION:
+            result_columns = None
+            if source_object.needs_result_columns:
                 describe_result = getattr(source, "get_procedure_result_columns", None)
                 if describe_result is not None:
                     result_columns = describe_result(name)
-            if definition is None:
-                definition = _object_definition(source, kind, name)
-            if not definition:
-                raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
-            converted_sql = transpile_sql(
-                definition,
+            converted_sql = source_object.to_target_sql(
                 source_schema=credentials.source.schema,
                 target_schema=credentials.target.schema,
-                procedure_results_as_function=(
-                    kind is ObjectKind.PROCEDURE and target_kind is ObjectKind.FUNCTION
-                ),
-                procedure_result_columns=result_columns,
+                result_columns=result_columns,
             )
             _create_object(target, target_kind, converted_sql)
             results.append(
@@ -235,18 +208,17 @@ def _object_exists(
     target: TargetCatalog,
     kind: ObjectKind,
     name: str,
-    argument_types: tuple[str, ...] = (),
-    *,
-    function_signature: bool = False,
+    argument_types: tuple[str, ...] | None = None,
 ) -> bool:
+    """With ``argument_types`` None, any routine with the name counts."""
     if kind is ObjectKind.FUNCTION:
-        if function_signature:
-            return target.function_exists(name, argument_types)
-        return target.function_exists(name)
+        if argument_types is None:
+            return target.function_exists(name)
+        return target.function_exists(name, argument_types)
     if kind is ObjectKind.VIEW:
         return target.view_exists(name)
     if kind is ObjectKind.PROCEDURE:
-        return target.procedure_exists(name, argument_types)
+        return target.procedure_exists(name, argument_types or ())
     raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
 
 

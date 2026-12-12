@@ -243,6 +243,54 @@ class ViewProcedureMigrationTests(unittest.TestCase):
             {"result_proc": ObjectKind.FUNCTION, "no_result_proc": ObjectKind.PROCEDURE},
         )
 
+    def test_procedure_with_output_and_result_stays_procedure(self):
+        source = ResultMemorySource()
+        source.definitions[ObjectKind.PROCEDURE]["result_proc"] = (
+            "CREATE PROCEDURE dbo.result_proc @value INT OUTPUT AS BEGIN "
+            "SELECT @value AS value; END"
+        )
+        described = []
+        source.get_procedure_result_columns = described.append
+        target = MemoryTarget()
+        checked = []
+        target.procedure_exists = lambda name, types: checked.append((name, types))
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            SelectProcedures(),
+        ).execute()
+
+        outcome = next(item for item in result.procedure_migrations if item.name == "result_proc")
+        self.assertIs(outcome.status, MigrationStatus.CREATED)
+        self.assertIs(outcome.target_kind, ObjectKind.PROCEDURE)
+        self.assertIn(("result_proc", ("INTEGER",)), checked)
+        self.assertEqual(described, [])
+        self.assertIn(
+            'CREATE PROCEDURE "app"."result_proc"(INOUT "value" INTEGER, OUT "resultado" REFCURSOR)',
+            target.created_procedures[0],
+        )
+        self.assertEqual(target.created_functions, [])
+
+    def test_rejects_definition_of_another_object_kind(self):
+        source = MemorySource()
+        source.definitions[ObjectKind.VIEW]["good_view"] = (
+            "CREATE FUNCTION dbo.good_view() RETURNS INT AS BEGIN RETURN 1; END"
+        )
+        target = MemoryTarget()
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            SelectAll(),
+        ).execute()
+
+        outcome = next(item for item in result.view_migrations if item.name == "good_view")
+        self.assertIs(outcome.status, MigrationStatus.FAILED)
+        self.assertIn("não é uma View T-SQL", outcome.error)
+        self.assertEqual(target.created_views, [])
+        self.assertEqual(target.created_functions, [])
+
     def test_cli_reports_source_procedure_created_as_postgres_function(self):
         output = StringIO()
 
