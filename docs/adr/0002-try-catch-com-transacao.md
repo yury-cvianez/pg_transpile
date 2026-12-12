@@ -24,8 +24,15 @@ Dentro de um `BEGIN TRY` com transação, `RETURN` é rejeitado, porque no SQL S
 
 Fora desse padrão, comandos de transação, `@@TRANCOUNT` e DML dentro do CATCH são rejeitados. O motivo da proibição de DML no CATCH: no SQL Server o DML depois do `ROLLBACK` é confirmado mesmo que o erro seja repassado, enquanto no PostgreSQL o `RAISE;` desfaz esse DML junto com a transação de quem chama.
 
+### Tabelas temporárias e resultados com CATCH que relança
+
+Atualização de 2026-12-12. Um `BEGIN TRY` sem transação também aceita operações em tabela temporária (`CREATE TABLE #t`, `SELECT … INTO #t`, `DROP TABLE [IF EXISTS] #t`, DML em `#t`) e `SELECT` de resultado, desde que o `BEGIN CATCH` termine com `THROW`. Nesse caso a rotina termina com erro nos dois bancos: as tabelas temporárias somem e quem chama recebe o erro, então o que o bloco `EXCEPTION` desfaz nunca é observado. Sem esse `THROW`, continua rejeitado, porque o PostgreSQL desfaria a tabela temporária e fecharia o cursor de resultado enquanto a rotina seguiria executando.
+
+Operações em tabela temporária dentro do `BEGIN CATCH` são sempre aceitas, porque não deixam efeito observável depois da rotina.
+
 ## Consequências
 
 - O momento do `COMMIT` muda. A Procedure convertida não confirma nada sozinha. Se quem chama estiver numa transação explícita, as alterações só valem quando ela for confirmada.
 - No SQL Server, se o `SELECT` posterior ao `COMMIT` falhar, o trabalho já confirmado permanece. Na conversão, tudo é desfeito. Abrir o cursor de resultado não executa a consulta, então essa falha só aparece no `FETCH` de quem chama, depois do `CALL`.
+- Com `SELECT` de resultado num `BEGIN TRY` cujo `CATCH` relança, o SQL Server pode entregar linhas ao cliente antes do erro. Na conversão, quem chama recebe só o erro.
 - Valores de variáveis e de parâmetros `INOUT` alterados no TRY permanecem no CATCH, como no SQL Server.

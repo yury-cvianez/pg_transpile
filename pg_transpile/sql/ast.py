@@ -419,6 +419,15 @@ DATA_CHANGING_STATEMENTS = (
 )
 
 
+def changes_only_temporary_table(statement: Statement) -> bool:
+    """A data-changing statement whose effect ends with the session's #table."""
+    if isinstance(statement, (CreateTempTable, CreateTempTableAs)):
+        return True
+    if isinstance(statement, (DropTable, Insert, Update, Delete)):
+        return statement.table.parts[-1].startswith("#")
+    return False
+
+
 def nested_blocks(statement: Statement) -> tuple[tuple[Statement, ...], ...]:
     """Statement blocks directly nested in a statement, in source order."""
     if isinstance(statement, Conditional):

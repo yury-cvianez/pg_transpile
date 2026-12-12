@@ -372,6 +372,34 @@ class TryCatchTests(unittest.TestCase):
             converted,
         )
 
+    def test_try_without_transaction_with_temp_tables_and_results_when_catch_rethrows(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY "
+                "DROP TABLE IF EXISTS #t; SELECT a INTO #t FROM dbo.T; SELECT a FROM #t; "
+                "END TRY "
+                "BEGIN CATCH DROP TABLE IF EXISTS #t; THROW; END CATCH",
+                "@n INT OUTPUT",
+            )
+        )
+
+        self.assertIn('CREATE FUNCTION "dbo"."p"', converted)
+        self.assertIn('        OPEN "resultado" FOR\n', converted)
+        self.assertIn("    EXCEPTION WHEN OTHERS THEN\n        RAISE;\n    END;", converted)
+
+    def test_try_without_transaction_keeps_rejecting_what_the_error_would_undo(self):
+        cases = {
+            # No THROW: PostgreSQL would undo the temp table and keep running.
+            "BEGIN TRY SELECT a INTO #t FROM dbo.T; END TRY BEGIN CATCH SET @n = 0; END CATCH": "sem transação",
+            "BEGIN TRY SELECT a FROM dbo.T; END TRY BEGIN CATCH SET @n = 0; END CATCH": "SELECT de resultado",
+            # A permanent table change survives the error in SQL Server.
+            "BEGIN TRY DELETE FROM dbo.T; END TRY BEGIN CATCH THROW; END CATCH": "sem transação",
+            "BEGIN TRY SET @n = 1; END TRY BEGIN CATCH DELETE FROM dbo.T; THROW; END CATCH": "BEGIN CATCH",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@n INT OUTPUT"))
+
     def test_rejects_transaction_control_outside_the_supported_pattern(self):
         tran = "BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT;"
         rollback = "BEGIN CATCH ROLLBACK; END CATCH"
@@ -510,7 +538,8 @@ class ReviewRegressionTests(unittest.TestCase):
                 "RETURN dentro de BEGIN TRY",
             f"BEGIN TRY BEGIN TRAN; UPDATE dbo.T SET a = 1; SELECT a FROM dbo.T; COMMIT; END TRY {rollback}":
                 "SELECT de resultado em BEGIN TRY só é suportado após COMMIT",
-            "BEGIN TRY SELECT a FROM dbo.T; END TRY BEGIN CATCH THROW; END CATCH":
+            # Without THROW the routine keeps running after the cursor is undone.
+            "BEGIN TRY SELECT a FROM dbo.T; END TRY BEGIN CATCH SET NOCOUNT ON; END CATCH":
                 "SELECT de resultado em BEGIN TRY só é suportado após COMMIT",
         }
         for body, message in cases.items():

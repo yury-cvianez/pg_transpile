@@ -317,6 +317,13 @@ class Parser:
 
         if self._contains_statement(try_statements, ast.TryCatch):
             self._fail_at("BEGIN TRY aninhado não é suportado", start.start)
+        # A CATCH that ends by raising ends the routine with an error in both
+        # databases, so what the error undoes in PostgreSQL is never observed:
+        # #tables die with the routine and result rows never reach a caller
+        # that only gets the error (ADR 0002).
+        rethrows = bool(catch_statements) and isinstance(
+            catch_statements[-1], (ast.Rethrow, ast.Throw)
+        )
         transactional = bool(try_statements) and isinstance(
             try_statements[0], ast.BeginTransaction
         )
@@ -345,7 +352,7 @@ class Parser:
             try_statements = before_commit + body[commits[0] + 1 :]
         else:
             before_commit = try_statements
-        if self._contains_statement(before_commit, ast.Query):
+        if self._contains_statement(before_commit, ast.Query) and (transactional or not rethrows):
             # The rows would reach the caller even if a later error undoes the work.
             self._fail_at(
                 "SELECT de resultado em BEGIN TRY só é suportado após COMMIT", start.start
@@ -361,16 +368,20 @@ class Parser:
         for statement in ast.all_statements((*try_statements, *catch_statements)):
             if isinstance(statement, ast.TRANSACTION_STATEMENTS):
                 self._fail_transaction(statement)
-        if not transactional and self._contains_statement(
-            try_statements, ast.DATA_CHANGING_STATEMENTS
+        if not transactional and self._contains(
+            try_statements,
+            lambda statement: isinstance(statement, ast.DATA_CHANGING_STATEMENTS)
+            and not (rethrows and ast.changes_only_temporary_table(statement)),
         ):
             # SQL Server keeps each statement that already ran; the exception
             # block would undo them all.
             self._fail_at(
                 "BEGIN TRY sem transação com alteração de dados não é suportado", start.start
             )
-        if self._contains_statement(
-            catch_statements, (*ast.DATA_CHANGING_STATEMENTS, ast.Query)
+        if self._contains(
+            catch_statements,
+            lambda statement: isinstance(statement, (*ast.DATA_CHANGING_STATEMENTS, ast.Query))
+            and not ast.changes_only_temporary_table(statement),
         ):
             self._fail_at(
                 "Comando que altera dados ou retorna resultado em BEGIN CATCH não é suportado",
@@ -558,9 +569,12 @@ class Parser:
         return tuple(declarations)
 
     def _contains_statement(self, statements, kind: type | tuple[type, ...]) -> bool:
+        return self._contains(statements, lambda statement: isinstance(statement, kind))
+
+    def _contains(self, statements, predicate) -> bool:
         return any(
-            isinstance(statement, kind)
-            or any(self._contains_statement(block, kind) for block in ast.nested_blocks(statement))
+            predicate(statement)
+            or any(self._contains(block, predicate) for block in ast.nested_blocks(statement))
             for statement in statements
         )
 
