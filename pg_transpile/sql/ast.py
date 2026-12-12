@@ -200,6 +200,14 @@ class SelectItem:
 
 
 @dataclass(frozen=True)
+class Top:
+    """TOP n [WITH TIES]: at most ``count`` rows, in the query's ORDER BY."""
+
+    count: Expression
+    with_ties: bool = False
+
+
+@dataclass(frozen=True)
 class SelectStatement:
     items: tuple[SelectItem, ...]
     source: TableReference | None = None
@@ -209,6 +217,7 @@ class SelectStatement:
     order_by: tuple[OrderByItem, ...] = ()
     ctes: tuple[CommonTableExpression, ...] = ()
     distinct: bool = False
+    top: Top | None = None  # None also for TOP 100 PERCENT: every row
 
 
 @dataclass(frozen=True)
@@ -540,6 +549,7 @@ def query_expressions(query: SelectStatement) -> tuple[Expression, ...]:
         query.predicate,
         *query.group_by,
         *(item.expression for item in query.order_by),
+        query.top.count if query.top is not None else None,
     )
 
 

@@ -85,7 +85,7 @@ Read this before migrating. A created object means the definition was converted 
 - **Tables, data, indexes, constraints, sequences, triggers, types and permissions.** They must already exist in the target: every referenced table must be there before a View or routine that uses it (step 7 of [How it works](#how-it-works)).
 - **Existing objects are never replaced.** To migrate a fixed or changed object again, drop it in PostgreSQL first. This includes objects created by an older version of this tool with another shape (for example a Procedure that is now migrated as a Function).
 - **No execution or result comparison.** The tool does not run the created routines. Test them against the same data in both databases before switching an application over.
-- **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
+- **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP … PERCENT` (other than `TOP 100 PERCENT`), `OFFSET`/`FETCH`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
 
 ### Callers must change: EXEC no longer works the same way
 
@@ -110,6 +110,7 @@ Read this before migrating. A created object means the definition was converted 
 - **Dates.** The date functions assume the source's `us_english` and `DATEFIRST 7` (docs/adr/0006). `DATEADD` on a `DATE` returns a `TIMESTAMP`. `DATETIME2(7)` keeps 6 fraction digits (docs/adr/0007).
 - **Text from other types.** `CONCAT` and implicit conversions write dates and numbers in PostgreSQL's format (ISO dates), not SQL Server's default style. `CONVERT` with a style keeps SQL Server's format.
 - **Types.** `NVARCHAR` becomes `VARCHAR` (the target database should use `UTF8`), `MONEY` becomes `NUMERIC`, `VARCHAR(MAX)` becomes `TEXT`, `VARBINARY` becomes `BYTEA`.
+- **`TOP (NULL)`.** SQL Server fails on a `NULL` row count; PostgreSQL's `LIMIT NULL` returns every row. A `TOP (@p)` whose parameter may be `NULL` needs a check before the query.
 - **Locks.** `WITH (UPDLOCK, HOLDLOCK)` locks the rows read until the end of the caller's transaction, but no longer prevents inserts of new matching rows; outside a transaction the lock is held longer than in SQL Server (docs/adr/0009).
 
 ### Permissions
@@ -165,6 +166,7 @@ The parser converts:
 
 - **Functions:** scalar Functions with expressions, local variables, assignments, nested `IF` blocks, `WHILE` and `RETURN`. Inline table Functions (`RETURNS TABLE AS RETURN (…)`, with CTEs) become SQL table Functions whose column types are read from the SQL Server catalog (docs/adr/0010).
 - **Views:** named CTEs, `CASE`, null checks, `IN` lists, `DISTINCT`, aliases, `INNER JOIN`/`LEFT JOIN` and grouping.
+- **Any query** (Views, Functions, CTEs, subqueries and Procedure statements): `TOP n`/`TOP (expression)` becomes `LIMIT`, `TOP … WITH TIES` becomes `FETCH FIRST … ROWS WITH TIES`, and `TOP 100 PERCENT` limits nothing; `ORDER BY` is accepted wherever SQL Server accepts it (with `TOP` outside Procedure statements).
 - **Procedures:**
   - Parameter defaults (`@p INT = 0`, constants only; see ADR 0004), `OUTPUT` parameters, local variables, `IF`/`WHILE` blocks and `RETURN;`.
   - `INSERT` (including `WITH ... INSERT INTO ... SELECT`), `UPDATE` (including `UPDATE alias ... FROM ... INNER JOIN` with a CTE) and `DELETE`.

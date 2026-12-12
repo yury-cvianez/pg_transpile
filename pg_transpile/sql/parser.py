@@ -308,6 +308,7 @@ class Parser:
             self._expect(";")
             return ast.DropTable(table, if_exists)
         offset = 2 if self._peek(1).text.upper() == "DISTINCT" else 1
+        offset += self._top_clause_length(offset)
         if (
             keyword == "SELECT"
             and self._peek(offset).kind is TokenKind.PARAMETER
@@ -964,6 +965,13 @@ class Parser:
             ctes = self._parse_ctes(allow_order_by)
         self._expect("SELECT")
         distinct = self._match("DISTINCT")
+        top, has_top = self._parse_top()
+        if (
+            assignment_targets is None
+            and self._current().kind is TokenKind.PARAMETER
+            and self._peek(1).text == "="
+        ):
+            self._fail("SELECT de atribuição só é suportado como comando de Procedure")
         items = []
         while True:
             if assignment_targets is not None:
@@ -1020,8 +1028,10 @@ class Parser:
             group_by = tuple(expressions)
         order_by = ()
         if self._match("ORDER"):
-            if not allow_order_by:
-                self._fail("ORDER BY fora de Procedure não é suportado")
+            if not allow_order_by and not has_top:
+                # SQL Server itself only allows it with TOP in a View, Function,
+                # CTE or subquery.
+                self._fail("ORDER BY sem TOP só é suportado em comando de Procedure")
             self._expect("BY")
             ordering = []
             while True:
@@ -1035,9 +1045,70 @@ class Parser:
                 if not self._match(","):
                     break
             order_by = tuple(ordering)
+        if top is not None and top.with_ties and not order_by:
+            self._fail("TOP WITH TIES exige ORDER BY")
         return ast.SelectStatement(
-            tuple(items), source, tuple(joins), predicate, group_by, order_by, tuple(ctes), distinct
+            tuple(items),
+            source,
+            tuple(joins),
+            predicate,
+            group_by,
+            order_by,
+            tuple(ctes),
+            distinct,
+            top,
         )
+
+    def _parse_top(self) -> tuple[ast.Top | None, bool]:
+        """TOP n | TOP (expression) [PERCENT] [WITH TIES]; also whether TOP was
+        written, since TOP 100 PERCENT limits nothing but allows ORDER BY."""
+        if not self._match("TOP"):
+            return None, False
+        token = self._previous()
+        if self._match("("):
+            count = self._parse_expression()
+            self._expect(")")
+        else:
+            number = self._advance()
+            if number.kind is not TokenKind.NUMBER:
+                self._fail("Esperado número após TOP", number)
+            count = ast.Literal(number.text)
+        if self._match("PERCENT"):
+            if not (isinstance(count, ast.Literal) and count.value == "100"):
+                self._fail("TOP PERCENT só é suportado como TOP 100 PERCENT", token)
+            if self._current().text.upper() == "WITH":
+                self._fail("TOP PERCENT WITH TIES não é suportado", token)
+            return None, True
+        with_ties = False
+        if self._current().text.upper() == "WITH" and self._peek(1).text.upper() == "TIES":
+            self._advance()
+            self._advance()
+            with_ties = True
+        return ast.Top(count, with_ties), True
+
+    def _top_clause_length(self, offset: int) -> int:
+        """Tokens of a TOP clause starting ``offset`` tokens ahead, or 0."""
+        if self._peek(offset).text.upper() != "TOP":
+            return 0
+        length = 1
+        if self._peek(offset + length).text == "(":
+            depth = 0
+            while True:
+                text = self._peek(offset + length).text
+                length += 1
+                depth += {"(": 1, ")": -1}.get(text, 0)
+                if depth == 0 or text == "":
+                    break
+        else:
+            length += 1
+        if self._peek(offset + length).text.upper() == "PERCENT":
+            length += 1
+        if (
+            self._peek(offset + length).text.upper() == "WITH"
+            and self._peek(offset + length + 1).text.upper() == "TIES"
+        ):
+            length += 2
+        return length
 
     def _parse_ctes(self, allow_order_by: bool) -> list[ast.CommonTableExpression]:
         ctes = []

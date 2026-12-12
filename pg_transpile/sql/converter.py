@@ -436,6 +436,9 @@ def _row_lock(
     """
     if select.ctes:
         raise TranspileError("UPDLOCK em SELECT com WITH não é suportado", source, 0)
+    if select.top is not None:
+        # The lock would cover every matching row, not just the TOP ones.
+        raise TranspileError("UPDLOCK em SELECT com TOP não é suportado", source, 0)
     lock_query = ast.SelectStatement(
         (ast.SelectItem(ast.Literal("1")),), select.source, select.joins, select.predicate
     )
@@ -1178,6 +1181,21 @@ def _select(
             ) + (f" {item.direction}" if item.direction else "")
             for item in query.order_by
         )
+    if query.top is not None:
+        count = _expression(
+            query.top.count,
+            source,
+            variable_names=variable_names,
+            source_schema=source_schema,
+            target_schema=target_schema,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+        )
+        if query.top.with_ties:
+            result += f"\nFETCH FIRST {count} ROWS WITH TIES"
+        else:
+            result += f"\nLIMIT {count}"
     return result
 
 

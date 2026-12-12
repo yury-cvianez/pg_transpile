@@ -966,5 +966,70 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
             transpile_sql("CREATE VIEW dbo.v AS SELECT 'unterminated")
 
 
+class TopAndOrderByTests(unittest.TestCase):
+    def test_view_top_with_order_by_becomes_limit(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT DISTINCT TOP 10 a FROM dbo.T ORDER BY a DESC"
+        )
+
+        self.assertIn(
+            'SELECT DISTINCT "a"\nFROM "dbo"."T"\nORDER BY "a" DESC\nLIMIT 10;', converted
+        )
+
+    def test_top_100_percent_keeps_only_the_order(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT TOP (100) PERCENT a FROM dbo.T ORDER BY a"
+        )
+
+        self.assertIn('FROM "dbo"."T"\nORDER BY "a";', converted)
+        self.assertNotIn("LIMIT", converted)
+
+    def test_top_with_ties_becomes_fetch_first_with_ties(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT TOP 3 WITH TIES a FROM dbo.T ORDER BY a DESC"
+        )
+
+        self.assertIn('ORDER BY "a" DESC\nFETCH FIRST 3 ROWS WITH TIES;', converted)
+
+    def test_table_function_top_of_parameter_and_subquery_with_top(self):
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.F(@n INT) RETURNS TABLE AS RETURN ("
+            "SELECT TOP (@n) C.Id, (SELECT TOP 1 P.Valor FROM dbo.P P "
+            "WHERE P.ClienteID = C.Id ORDER BY P.Data DESC) AS ultimo "
+            "FROM dbo.C C ORDER BY C.Id)",
+            result_columns=(("Id", "int"), ("ultimo", "int")),
+        )
+
+        self.assertIn(
+            '(SELECT "P"."Valor"\nFROM "dbo"."P" AS "P"\nWHERE "P"."ClienteID" = "C"."Id"\n'
+            'ORDER BY "P"."Data" DESC\nLIMIT 1)',
+            converted,
+        )
+        self.assertIn('ORDER BY "C"."Id"\nLIMIT "F"."n"\n$function$;', converted)
+
+    def test_top_in_procedure_assignment_limits_the_rows_read(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p @v INT OUTPUT AS BEGIN "
+            "SELECT TOP 1 @v = Valor FROM dbo.T ORDER BY Data DESC; END"
+        )
+
+        self.assertIn(
+            'SELECT "Valor" AS "__value_1"\n        FROM "dbo"."T"\n'
+            '        ORDER BY "Data" DESC\n        LIMIT 1\n    LOOP',
+            converted,
+        )
+
+    def test_rejects_unsupported_top_and_order_by(self):
+        cases = {
+            "CREATE VIEW dbo.v AS SELECT TOP 10 PERCENT a FROM dbo.T ORDER BY a": "TOP PERCENT",
+            "CREATE VIEW dbo.v AS SELECT a FROM dbo.T ORDER BY a": "ORDER BY sem TOP",
+            "CREATE PROCEDURE dbo.p @v INT OUTPUT AS BEGIN "
+            "SELECT TOP 1 @v = a FROM dbo.T WITH (UPDLOCK) ORDER BY a; END": "UPDLOCK em SELECT com TOP",
+        }
+        for source, message in cases.items():
+            with self.subTest(source=source), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(source)
+
+
 if __name__ == "__main__":
     unittest.main()
