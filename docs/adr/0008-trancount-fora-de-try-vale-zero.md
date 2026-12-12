@@ -7,4 +7,5 @@ Decisão: fora de `BEGIN TRY/CATCH`, `@@TRANCOUNT` vira a constante `0`. É o n�
 ## Consequências
 
 - A guarda contra transação externa nunca dispara. No SQL Server, chamar a Procedure dentro de uma transação dá erro; no PostgreSQL, a rotina roda e suas alterações ficam com a transação de quem chama. Esse é o comportamento seguro na conversão, porque a rotina não confirma nada sozinha.
+- Ler o valor também dá 0: `SET @n = @@TRANCOUNT` ou um log com `@@TRANCOUNT` registram 0 mesmo quando quem chama tem uma transação aberta.
 - Código que dependa de `@@TRANCOUNT` para outra coisa fora de TRY/CATCH (por exemplo, `IF @@TRANCOUNT = 0 BEGIN TRANSACTION`) continua rejeitado pelo controle de transação, não por `@@TRANCOUNT`.
