@@ -246,7 +246,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
             {"result_proc": ObjectKind.FUNCTION, "no_result_proc": ObjectKind.PROCEDURE},
         )
 
-    def test_procedure_with_output_and_result_stays_procedure(self):
+    def test_procedure_with_output_and_result_becomes_function_with_cursor(self):
         source = ResultMemorySource()
         source.definitions[ObjectKind.PROCEDURE]["result_proc"] = (
             "CREATE PROCEDURE dbo.result_proc @value INT OUTPUT AS BEGIN "
@@ -256,7 +256,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         source.get_procedure_result_columns = described.append
         target = MemoryTarget()
         checked = []
-        target.procedure_exists = lambda name, types: checked.append((name, types))
+        target.function_exists = lambda name, types: checked.append((name, types))
 
         result = MigrationRun(
             self.credentials_path,
@@ -266,14 +266,14 @@ class ViewProcedureMigrationTests(unittest.TestCase):
 
         outcome = next(item for item in result.procedure_migrations if item.name == "result_proc")
         self.assertIs(outcome.status, MigrationStatus.CREATED)
-        self.assertIs(outcome.target_kind, ObjectKind.PROCEDURE)
+        self.assertIs(outcome.target_kind, ObjectKind.FUNCTION)
         self.assertIn(("result_proc", ("INTEGER",)), checked)
         self.assertEqual(described, [])
         self.assertIn(
-            'CREATE PROCEDURE "app"."result_proc"(INOUT "value" INTEGER, OUT "resultado" REFCURSOR)',
-            target.created_procedures[0],
+            'CREATE FUNCTION "app"."result_proc"(INOUT "value" INTEGER, OUT "resultado" REFCURSOR)',
+            target.created_functions[0],
         )
-        self.assertEqual(target.created_functions, [])
+        self.assertFalse(any('"result_proc"' in sql for sql in target.created_procedures))
 
     def test_rejects_definition_of_another_object_kind(self):
         source = MemorySource()

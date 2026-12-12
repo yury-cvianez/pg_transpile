@@ -318,7 +318,6 @@ class TryCatchTests(unittest.TestCase):
                 "END CATCH;",
                 "@n INT OUTPUT",
             ),
-            procedure_results_as_function=False,
         )
 
         self.assertIn(
@@ -378,17 +377,39 @@ class TryCatchTests(unittest.TestCase):
 class OutputWithResultTests(unittest.TestCase):
     SOURCE = "CREATE PROCEDURE dbo.p @n INT OUTPUT AS BEGIN SET @n = 1; SELECT 1 AS v; END"
 
-    def test_procedure_with_output_and_result_stays_procedure_with_cursor(self):
+    def test_procedure_with_output_and_result_becomes_function_with_cursor(self):
         converted = transpile_sql(self.SOURCE)
 
         self.assertIn(
-            'CREATE PROCEDURE "dbo"."p"(INOUT "n" INTEGER, OUT "resultado" REFCURSOR)', converted
+            'CREATE FUNCTION "dbo"."p"(INOUT "n" INTEGER, OUT "resultado" REFCURSOR)\n'
+            "LANGUAGE plpgsql\n",
+            converted,
         )
+        self.assertNotIn("RETURNS", converted)
         self.assertIn('    OPEN "resultado" FOR\n    SELECT 1 AS "v";', converted)
 
-    def test_rejects_forcing_procedure_with_output_into_table_function(self):
-        with self.assertRaisesRegex(TranspileError, "parâmetro OUTPUT e conjunto de resultados"):
-            transpile_sql(self.SOURCE, procedure_results_as_function=True)
+    def test_sequential_result_sets_become_one_cursor_each(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.Two AS BEGIN SELECT 1 AS a; SELECT 2 AS b; END"
+        )
+
+        self.assertIn(
+            'CREATE FUNCTION "dbo"."Two"(OUT "resultado" REFCURSOR, OUT "resultado_2" REFCURSOR)',
+            converted,
+        )
+        self.assertIn('OPEN "resultado_2" FOR\n    SELECT 2 AS "b";', converted)
+
+    def test_defaults_and_output_with_results_keep_cursors_after_defaults(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.Relatorio @Minimo INT = 0, @Total INT OUTPUT "
+            "AS BEGIN SET @Total = 1; SELECT @Minimo AS minimo; END"
+        )
+
+        self.assertIn(
+            'CREATE FUNCTION "dbo"."Relatorio"("Minimo" INTEGER DEFAULT 0, '
+            'INOUT "Total" INTEGER DEFAULT NULL, OUT "resultado" REFCURSOR)',
+            converted,
+        )
 
 
 class AssignmentAndRowCountRulesTests(unittest.TestCase):

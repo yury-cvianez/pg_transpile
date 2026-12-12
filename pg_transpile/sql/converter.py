@@ -108,7 +108,6 @@ def convert(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
-    procedure_results_as_function: bool | None = None,
     procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     if isinstance(definition, ast.FunctionDefinition):
@@ -166,10 +165,7 @@ def convert(
             f"{_select(definition.query, source, source_schema, target_schema)};"
         )
     if isinstance(definition, ast.ProcedureDefinition):
-        result_count = _procedure_query_count(definition.statements)
-        if procedure_results_as_function is None:
-            procedure_results_as_function = procedure_converts_to_function(definition)
-        if procedure_results_as_function and result_count:
+        if procedure_returns_table(definition):
             return _procedure_as_function(
                 definition,
                 source,
@@ -177,22 +173,11 @@ def convert(
                 target_schema,
                 procedure_result_columns,
             )
-        cursor_names = _result_cursor_names(definition, result_count)
+        cursor_names = _result_cursor_names(
+            definition, _procedure_query_count(definition.statements)
+        )
         result_cursors = _procedure_query_cursors(definition.statements, cursor_names)
         parameters = _parameters(definition.parameters, source)
-        defaulted = next(
-            (parameter for parameter in definition.parameters if parameter.default is not None),
-            None,
-        )
-        if cursor_names and defaulted is not None:
-            # PostgreSQL rejects a Procedure OUT parameter after one with
-            # DEFAULT, and the result cursors are OUT parameters (ADR 0003).
-            raise TranspileError(
-                f"Parâmetro com valor padrão (@{defaulted.name}) em Procedure com "
-                "resultado em OUT REFCURSOR não é suportado",
-                source,
-                defaulted.position,
-            )
         if cursor_names:
             output_parameters = ", ".join(
                 f'OUT {_quote(name)} REFCURSOR' for name in cursor_names
@@ -225,13 +210,21 @@ def convert(
         else:
             body_lines.append("    NULL;")
         body_lines.append("END;")
+        name = _identifier(definition.name, source_schema, target_schema, source=source, qualify=True)
+        body = "\n".join(body_lines)
+        if cursor_names:
+            # Result sets with OUTPUT values, or several result sets: a Function
+            # whose OUT REFCURSOR parameters carry the results (ADR 0005).
+            delimiter = _dollar_delimiter("function", body)
+            return (
+                f"CREATE FUNCTION {name}({parameters})\n"
+                "LANGUAGE plpgsql\n"
+                f"AS {delimiter}\n{body}\n{delimiter};"
+            )
         return (
-            f"CREATE PROCEDURE {_identifier(definition.name, source_schema, target_schema, source=source, qualify=True)}({parameters})\n"
+            f"CREATE PROCEDURE {name}({parameters})\n"
             "LANGUAGE plpgsql\n"
-            "AS $procedure$\n"
-            + "\n".join(body_lines)
-            + "\n"
-            "$procedure$;"
+            f"AS $procedure$\n{body}\n$procedure$;"
         )
     raise TypeError(f"Unsupported AST node: {type(definition).__name__}")
 
@@ -243,22 +236,7 @@ def _procedure_as_function(
     target_schema: str | None,
     result_metadata: tuple[tuple[str, str], ...] | None,
 ) -> str:
-    if _procedure_query_count(definition.statements) > 1:
-        raise TranspileError(
-            "Procedure com múltiplos conjuntos de resultados não pode virar uma Function",
-            source,
-            0,
-        )
     queries = _procedure_result_queries(definition.statements)
-    if not queries:
-        raise TranspileError("Function de Procedure exige um SELECT de resultado", source, 0)
-    output = next((parameter for parameter in definition.parameters if parameter.output), None)
-    if output is not None:
-        raise TranspileError(
-            "Procedure com parâmetro OUTPUT e conjunto de resultados não é suportada",
-            source,
-            output.position,
-        )
 
     if result_metadata is not None:
         if not result_metadata or any(not type_name for _, type_name in result_metadata):
@@ -1464,12 +1442,17 @@ def _result_function_parameter_renames(
 
 
 def procedure_converts_to_function(definition: ast.ProcedureDefinition) -> bool:
-    """A Procedure with a SELECT result set becomes a table Function.
+    """A Procedure with a SELECT result set becomes a Function (ADR 0005)."""
+    return _procedure_query_count(definition.statements) > 0
 
-    With OUTPUT parameters it stays a Procedure and returns the rows in a
-    REFCURSOR, since a table Function cannot also return parameter values.
+
+def procedure_returns_table(definition: ast.ProcedureDefinition) -> bool:
+    """One result set and no OUTPUT parameter: a table Function (RETURNS TABLE).
+
+    Otherwise the Function returns OUTPUT values as INOUT parameters and each
+    result set in an OUT REFCURSOR parameter.
     """
-    return _procedure_query_count(definition.statements) > 0 and not any(
+    return _procedure_query_count(definition.statements) == 1 and not any(
         parameter.output for parameter in definition.parameters
     )
 

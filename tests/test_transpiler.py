@@ -527,13 +527,6 @@ FROM "app"."Customer";''',
         self.assertIn('RETURNS TABLE ("result" INTEGER)', converted)
         self.assertEqual(converted.count("RETURN QUERY"), 2)
 
-    def test_rejects_sequential_result_sets_as_one_table_function(self):
-        with self.assertRaisesRegex(TranspileError, "múltiplos conjuntos de resultados"):
-            transpile_sql(
-                "CREATE PROCEDURE dbo.TwoResults AS BEGIN "
-                "SELECT 1 AS first_result; SELECT 2 AS second_result; END"
-            )
-
     def test_rejects_function_dml_and_procedure_value_return(self):
         with self.assertRaisesRegex(TranspileError, "DML em Function não é suportado"):
             transpile_sql("CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN DELETE FROM dbo.Item; RETURN 1; END")
@@ -650,17 +643,6 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
         )
 
         self.assertIn('(INOUT "Total" INTEGER DEFAULT NULL)', transpile_sql(source))
-
-    def test_rejects_default_parameter_in_procedure_with_result_cursor(self):
-        source = (
-            "CREATE PROCEDURE dbo.Relatorio @Minimo INT = 0, @Total INT OUTPUT "
-            "AS BEGIN SET @Total = 1; SELECT @Minimo AS minimo; END"
-        )
-
-        with self.assertRaisesRegex(TranspileError, "valor padrão.*REFCURSOR") as caught:
-            transpile_sql(source)
-
-        self.assertIn("@Minimo", str(caught.exception))
 
     def test_rejects_non_constant_parameter_default(self):
         source = "CREATE PROCEDURE dbo.p @Data DATE = GETDATE() AS BEGIN SET NOCOUNT ON; END"

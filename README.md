@@ -9,7 +9,7 @@ A run goes through these steps, in order:
 1. **Credentials.** Reads the JSON file with the source (SQL Server) and target (PostgreSQL) connections and schemas.
 2. **Validation.** Checks SQL Server 2022, PostgreSQL 17 or 18, the source schema, and the existing target schema with `USAGE` and `CREATE` privileges. Any failure stops the run before selection.
 3. **Selection.** Lists the source schema's Functions, Views, and Procedures, in that order, and the operator marks what to migrate (see [Selecting objects](#selecting-objects)).
-4. **Read and convert.** Each selected object's definition is read and transpiled: lexer → parser (syntax tree) → PostgreSQL converter. The transpiler also decides the target object: a Procedure with a result `SELECT` and no `OUTPUT` parameters becomes a table-returning Function (docs/adr/0003). A conversion failure marks only that object as failed; a partial conversion is never created.
+4. **Read and convert.** Each selected object's definition is read and transpiled: lexer → parser (syntax tree) → PostgreSQL converter. The transpiler also decides the target object: a Procedure with a result `SELECT` becomes a Function; without one it stays a Procedure (docs/adr/0005). A conversion failure marks only that object as failed; a partial conversion is never created.
 5. **Skip existing objects.** An object already present in the target (same kind, name, and argument types) is not replaced.
 6. **Dependency order.** Selected objects are created after the selected objects they reference; without a dependency between them, selection order is kept.
 7. **Dependency check.** Before creating an object, every object it references (tables, Views, Functions, Procedures) must exist in PostgreSQL. References to the source database and schema use the target schema; references to other schemas are checked under the same schema name. An object with a missing reference waits and gets one more attempt at the end, in dependency order; if a reference is still missing, it fails with the pending references. A reference to another SQL Server database (`other_db.schema.object`) is reported as unresolved and is not rewritten.
@@ -94,7 +94,7 @@ Design decisions:
 - **Fail per object, not per run.** Each object is converted and created independently; unsupported syntax raises `TranspileError` with a source position and nothing partial is installed (docs/adr/0001).
 - **The transpiler decides the target object**, so the workflow does not parse SQL; it only orders, checks, and creates.
 - **Explicit boundaries.** Databases and the terminal sit behind small protocols; tests replace them with fakes.
-- **`TRY`/`CATCH` with a transaction** becomes an `EXCEPTION` block and the converted routine does not commit by itself (docs/adr/0002); **a Procedure with `OUTPUT` and a result set** returns the result in a `REFCURSOR` (docs/adr/0003).
+- **`TRY`/`CATCH` with a transaction** becomes an `EXCEPTION` block and the converted routine does not commit by itself (docs/adr/0002); **a Procedure with `OUTPUT` and a result set, or several result sets,** becomes a Function that returns each result in a `REFCURSOR` (docs/adr/0005).
 
 Vocabulary follows `GLOSSARY.md`; architecture decisions are in `docs/adr/`.
 
@@ -129,26 +129,28 @@ The parser converts:
 
 `SET NOCOUNT ON` and `SET XACT_ABORT ON` are ignored, and supported `THROW` statements become PostgreSQL exceptions.
 
-During migration, a source Procedure becomes one of two PostgreSQL objects:
+During migration, a source Procedure becomes one of three PostgreSQL objects (docs/adr/0005):
 
-- **Result `SELECT`, no `OUTPUT` parameters:** a table-returning Function, provided it has one result shape and its result-column metadata can be determined. Call it with `SELECT`:
+- **One result `SELECT`, no `OUTPUT` parameters:** a table-returning Function, provided it has one result shape and its result-column metadata can be determined. Call it with `SELECT`:
 
   ```sql
   SELECT * FROM "dbo"."RelatorioVendasClientes"('2025-01-01', '2025-01-31');
   ```
 
-- **All other Procedures:** a PostgreSQL Procedure. `OUTPUT` parameters become `INOUT`. A result `SELECT` is returned in an `OUT "resultado" REFCURSOR`, which the caller reads in the same transaction (docs/adr/0003):
+- **Result `SELECT` with `OUTPUT` parameters, or several result sets:** a Function. `OUTPUT` parameters become `INOUT` and each result set is returned in an `OUT "resultado"` REFCURSOR (`resultado_2`, …). The caller gets the output values and cursor names in one row, then reads each cursor in the same transaction:
 
   ```sql
   BEGIN;
-  CALL "dbo"."usp_ProcessarFechamento"('2025-01-01', '2025-01-31', 'ana', NULL, NULL, NULL, NULL, NULL);
+  SELECT * FROM "dbo"."usp_ProcessarFechamento"('2025-01-01', '2025-01-31', 'ana', NULL, NULL, NULL, NULL);
   FETCH ALL FROM "resultado";
   COMMIT;
   ```
 
+- **No result `SELECT`:** a PostgreSQL Procedure, called with `CALL`. `OUTPUT` parameters become `INOUT`.
+
 `BEGIN TRY` with `BEGIN TRANSACTION ... COMMIT` and a `BEGIN CATCH` that starts with `ROLLBACK` becomes a PL/pgSQL `EXCEPTION` block. The converted Procedure does not commit by itself: its changes are committed by the caller's transaction (docs/adr/0002). An argument passed to `EXEC` without `OUTPUT` is copied first, so the called Procedure cannot change the caller's variable.
 
-Procedures with multiple sequential result sets cannot be represented as one PostgreSQL table-returning Function and are rejected with an explicit conversion error. Mutually exclusive result queries must have compatible output columns.
+Mutually exclusive result queries (in `IF`/`ELSE` branches) count as one result set and must have compatible output columns.
 
 Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
 

@@ -219,7 +219,7 @@ def _convert_object(
     try:
         # A Function or View keeps its kind, so an existing one is skipped
         # without reading its definition. A Procedure's Objeto de destino
-        # (kind and signature) is only known after reading it (ADR 0003).
+        # (kind and signature) is only known after reading it (ADR 0005).
         if kind is not ObjectKind.PROCEDURE and _object_exists(target, kind, name):
             return ObjectMigrationResult(name, MigrationStatus.SKIPPED, target_kind=kind)
         definition = _object_definition(source, kind, name)

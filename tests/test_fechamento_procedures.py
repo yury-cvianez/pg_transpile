@@ -68,9 +68,9 @@ class ProcessarFechamentoTests(unittest.TestCase):
     def setUp(self):
         self.converted = convert("usp_ProcessarFechamento")
 
-    def test_stays_procedure_with_output_parameters_and_result_cursor(self):
+    def test_becomes_function_with_output_parameters_and_result_cursor(self):
         self.assertIn(
-            'CREATE PROCEDURE "pgtranspile_test"."usp_ProcessarFechamento"('
+            'CREATE FUNCTION "pgtranspile_test"."usp_ProcessarFechamento"('
             '"DataInicial" DATE, "DataFinal" DATE, "Usuario" VARCHAR(100), '
             'INOUT "LoteID" INTEGER, INOUT "QtdProcessados" INTEGER, INOUT "QtdRejeitados" INTEGER, '
             'INOUT "ValorTotalProcessado" NUMERIC(18, 2), OUT "resultado" REFCURSOR)',
@@ -127,12 +127,6 @@ class ProcessarFechamentoTests(unittest.TestCase):
         ):
             with self.subTest(fragment=fragment):
                 self.assertIn(fragment, self.converted)
-
-    def test_cannot_be_forced_into_a_table_function(self):
-        source = (FIXTURES / "usp_ProcessarFechamento.sql").read_text(encoding="utf-8")
-
-        with self.assertRaisesRegex(TranspileError, "parâmetro OUTPUT e conjunto de resultados"):
-            transpile_sql(source, procedure_results_as_function=True)
 
 
 if __name__ == "__main__":

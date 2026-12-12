@@ -4,7 +4,12 @@ from dataclasses import dataclass
 from enum import Enum
 
 from .sql import ast
-from .sql.converter import convert, postgres_data_type, procedure_converts_to_function
+from .sql.converter import (
+    convert,
+    postgres_data_type,
+    procedure_converts_to_function,
+    procedure_returns_table,
+)
 from .sql.errors import TranspileError
 from .sql.parser import parse
 from .sql.references import Dependency, DependencyKind, dependencies, without_database
@@ -27,8 +32,9 @@ _SOURCE_KINDS = {
 class SourceObject:
     """An Objeto de origem read once, knowing the shape of its Objeto de destino.
 
-    A Procedure with a result set becomes a table Function, unless it also has
-    OUTPUT parameters (ADR 0003). ``target_argument_types`` identifies the
+    A Procedure with a result set becomes a Function (ADR 0005): a table
+    Function for one result set without OUTPUT parameters, otherwise one with
+    INOUT and OUT REFCURSOR parameters. ``target_argument_types`` identifies the
     Objeto de destino: PostgreSQL types of the input and INOUT parameters.
     ``schema`` and ``name`` are the source name (schema None when unqualified);
     ``dependencies`` are the objects it references, named as in the source.
@@ -45,11 +51,10 @@ class SourceObject:
 
     @property
     def needs_result_columns(self) -> bool:
-        """True when a Procedure becomes a Function whose result columns the
-        SQL Server catalog can describe more precisely than inference."""
-        return (
-            self.source_kind is ObjectKind.PROCEDURE
-            and self.target_kind is ObjectKind.FUNCTION
+        """True when a Procedure becomes a table Function whose result columns
+        the SQL Server catalog can describe more precisely than inference."""
+        return isinstance(self._definition, ast.ProcedureDefinition) and procedure_returns_table(
+            self._definition
         )
 
     def to_target_sql(
@@ -73,7 +78,6 @@ class SourceObject:
             self._source,
             source_schema=source_schema,
             target_schema=target_schema,
-            procedure_results_as_function=self.target_kind is ObjectKind.FUNCTION,
             procedure_result_columns=result_columns,
         )
 
@@ -105,7 +109,6 @@ def transpile_sql(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
-    procedure_results_as_function: bool | None = None,
     procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     """Convert one supported T-SQL object definition to PostgreSQL SQL."""
@@ -114,7 +117,6 @@ def transpile_sql(
         source,
         source_schema=source_schema,
         target_schema=target_schema,
-        procedure_results_as_function=procedure_results_as_function,
         procedure_result_columns=procedure_result_columns,
     )
 
