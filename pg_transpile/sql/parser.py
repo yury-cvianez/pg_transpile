@@ -754,26 +754,38 @@ class Parser:
                 return ()
             parameters = []
             while self._current().kind is TokenKind.PARAMETER:
-                token = self._advance()
-                data_type = self._parse_data_type()
-                parameters.append(
-                    ast.Parameter(token.text, data_type, token.start, self._parse_output_mode())
-                )
+                parameters.append(self._parse_parameter())
                 if not self._match(","):
                     break
             return tuple(parameters)
         parameters = []
         if not self._match(")"):
             while True:
-                token = self._expect_kind(TokenKind.PARAMETER, "Esperado parâmetro T-SQL")
-                data_type = self._parse_data_type()
-                parameters.append(
-                    ast.Parameter(token.text, data_type, token.start, self._parse_output_mode())
-                )
+                parameters.append(self._parse_parameter())
                 if self._match(")"):
                     break
                 self._expect(",")
         return tuple(parameters)
+
+    def _parse_parameter(self) -> ast.Parameter:
+        """Parse ``@name type [= constant] [OUTPUT]``."""
+        token = self._expect_kind(TokenKind.PARAMETER, "Esperado parâmetro T-SQL")
+        data_type = self._parse_data_type()
+        default = None
+        if self._match("="):
+            start = self._current()
+            default = self._parse_expression()
+            # T-SQL only accepts a constant or NULL as a parameter default.
+            signed_number = (
+                isinstance(default, ast.UnaryExpression)
+                and default.operator in {"-", "+"}
+                and isinstance(default.operand, ast.Literal)
+                and default.operand.value[:1].isdigit()
+            )
+            if not (isinstance(default, ast.Literal) or signed_number):
+                self._fail("Valor padrão de parâmetro deve ser constante", start)
+        output = self._parse_output_mode()
+        return ast.Parameter(token.text, data_type, token.start, output, default)
 
     def _parse_output_mode(self) -> bool:
         return self._match("OUTPUT") or self._match("OUT")

@@ -37,6 +37,7 @@ class Parameter:
     data_type: DataType
     position: int = 0
     output: bool = False
+    default: Literal | UnaryExpression | None = None
 
 
 @dataclass(frozen=True)

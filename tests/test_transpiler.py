@@ -610,6 +610,71 @@ RETURNS INT AS BEGIN RETURN (@a + @b) * @c; END"""
         with self.assertRaisesRegex(TranspileError, "Comando ainda não é suportado"):
             transpile_sql(source)
 
+    def test_procedure_parameter_default_becomes_postgres_default(self):
+        source = (
+            "CREATE PROCEDURE dbo.Analisar\r\n"
+            "    @DataInicial DATE,\r\n"
+            "    @ValorMinimo DECIMAL(18,2) = 0,\r\n"
+            "    @Rotulo VARCHAR(10) = 'todos',\r\n"
+            "    @Limite INT = -1\r\n"
+            "AS\r\nBEGIN\r\n    SET NOCOUNT ON;\r\nEND"
+        )
+
+        result = transpile_sql(source)
+
+        self.assertIn(
+            '("DataInicial" DATE, "ValorMinimo" NUMERIC(18, 2) DEFAULT 0, '
+            "\"Rotulo\" VARCHAR(10) DEFAULT 'todos', \"Limite\" INTEGER DEFAULT -1)",
+            result,
+        )
+
+    def test_required_parameters_after_a_default_receive_default_null(self):
+        source = (
+            "CREATE PROCEDURE dbo.Analisar @ValorMinimo DECIMAL(18,2) = 0, "
+            "@Codigo INT, @Total INT OUTPUT "
+            "AS BEGIN SET @Total = @Codigo; END"
+        )
+
+        result = transpile_sql(source)
+
+        self.assertIn(
+            '("ValorMinimo" NUMERIC(18, 2) DEFAULT 0, "Codigo" INTEGER DEFAULT NULL, '
+            'INOUT "Total" INTEGER DEFAULT NULL)',
+            result,
+        )
+
+    def test_output_parameter_with_default_keeps_mode_and_default(self):
+        source = (
+            "CREATE PROCEDURE dbo.Contar @Total INT = NULL OUTPUT "
+            "AS BEGIN SET @Total = 1; END"
+        )
+
+        self.assertIn('(INOUT "Total" INTEGER DEFAULT NULL)', transpile_sql(source))
+
+    def test_rejects_default_parameter_in_procedure_with_result_cursor(self):
+        source = (
+            "CREATE PROCEDURE dbo.Relatorio @Minimo INT = 0, @Total INT OUTPUT "
+            "AS BEGIN SET @Total = 1; SELECT @Minimo AS minimo; END"
+        )
+
+        with self.assertRaisesRegex(TranspileError, "valor padrão.*REFCURSOR") as caught:
+            transpile_sql(source)
+
+        self.assertIn("@Minimo", str(caught.exception))
+
+    def test_rejects_non_constant_parameter_default(self):
+        source = "CREATE PROCEDURE dbo.p @Data DATE = GETDATE() AS BEGIN SET NOCOUNT ON; END"
+
+        with self.assertRaisesRegex(TranspileError, "Valor padrão de parâmetro deve ser constante"):
+            transpile_sql(source)
+        with self.assertRaisesRegex(TranspileError, "deve ser constante"):
+            transpile_sql(source.replace("GETDATE()", "-'x'"))
+
+    def test_function_parameter_default_becomes_postgres_default(self):
+        source = "CREATE FUNCTION dbo.f(@x INT = 2) RETURNS INT AS BEGIN RETURN @x; END"
+
+        self.assertIn('("x" INTEGER DEFAULT 2)', transpile_sql(source))
+
     def test_rejects_create_or_alter_without_partial_sql(self):
         with self.assertRaisesRegex(TranspileError, "OR ALTER"):
             transpile_sql("CREATE OR ALTER VIEW dbo.v AS SELECT 1;")

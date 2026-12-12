@@ -180,6 +180,19 @@ def convert(
         cursor_names = _result_cursor_names(definition, result_count)
         result_cursors = _procedure_query_cursors(definition.statements, cursor_names)
         parameters = _parameters(definition.parameters, source)
+        defaulted = next(
+            (parameter for parameter in definition.parameters if parameter.default is not None),
+            None,
+        )
+        if cursor_names and defaulted is not None:
+            # PostgreSQL rejects a Procedure OUT parameter after one with
+            # DEFAULT, and the result cursors are OUT parameters (ADR 0003).
+            raise TranspileError(
+                f"Parâmetro com valor padrão (@{defaulted.name}) em Procedure com "
+                "resultado em OUT REFCURSOR não é suportado",
+                source,
+                defaulted.position,
+            )
         if cursor_names:
             output_parameters = ", ".join(
                 f'OUT {_quote(name)} REFCURSOR' for name in cursor_names
@@ -850,10 +863,22 @@ def _parameter(
     parameter: ast.Parameter,
     source: str,
     name_overrides: dict[str, str] | None = None,
+    after_default: bool = False,
 ) -> str:
+    """Render one parameter; ``after_default`` marks one after a defaulted one.
+
+    PostgreSQL requires every input parameter after one with DEFAULT to have
+    one too, while T-SQL does not; a required parameter there gets DEFAULT
+    NULL, which only changes calls that SQL Server would reject.
+    """
     name = (name_overrides or {}).get(parameter.name.casefold(), parameter.name)
     mode = "INOUT " if parameter.output else ""
-    return f"{mode}{_quote(name)} {_data_type(parameter.data_type, source)}"
+    rendered = f"{mode}{_quote(name)} {_data_type(parameter.data_type, source)}"
+    if parameter.default is not None:
+        return rendered + " DEFAULT " + _expression(parameter.default, source)
+    if after_default:
+        return rendered + " DEFAULT NULL"
+    return rendered
 
 
 def postgres_data_type(data_type: ast.DataType, source: str = "") -> str:
@@ -896,9 +921,12 @@ def _parameters(
     source: str,
     name_overrides: dict[str, str] | None = None,
 ) -> str:
-    return ", ".join(
-        _parameter(parameter, source, name_overrides) for parameter in parameters
-    )
+    rendered = []
+    after_default = False
+    for parameter in parameters:
+        rendered.append(_parameter(parameter, source, name_overrides, after_default))
+        after_default = after_default or parameter.default is not None
+    return ", ".join(rendered)
 
 
 def _variable_names(
