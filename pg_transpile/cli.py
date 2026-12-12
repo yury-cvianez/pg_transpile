@@ -7,7 +7,7 @@ from collections.abc import Sequence
 from typing import TextIO
 
 from .adapters import DatabaseConnector
-from .console import Style
+from .console import InputTimeout, Style, TimedInput
 from .errors import MigrationError
 from .migration_run import (
     MigrationRun,
@@ -17,6 +17,14 @@ from .migration_run import (
     ObjectMigrationResult,
 )
 from .selection import ConsoleSelector
+
+IDLE_TIMEOUT_SECONDS = 20 * 60
+_NEXT_PROMPT = "Migrar mais (view, function, procedure; sair encerra): "
+_KIND_COMMANDS = {
+    command: kind
+    for kind in ObjectKind
+    for command in (kind.value.casefold(), kind.value.casefold() + "s")
+}
 
 _SYMBOLS = {
     MigrationStatus.CREATED: ("✔", "green"),
@@ -32,7 +40,14 @@ def main(
     selector=None,
     output: TextIO | None = None,
     error_output: TextIO | None = None,
+    input_fn=None,
 ) -> int:
+    """Migrate the operator's selection, then keep the session open for more.
+
+    After each migration the operator types a kind to select and migrate again,
+    or ``sair``. The session ends there, at end of input, or after
+    IDLE_TIMEOUT_SECONDS without a typed line at any prompt.
+    """
     output = sys.stdout if output is None else output
     error_output = sys.stderr if error_output is None else error_output
     parser = argparse.ArgumentParser(
@@ -49,22 +64,59 @@ def main(
 
     print(f"{style.bold('pg_transpile')} {style.dim('· SQL Server → PostgreSQL')}", file=output)
     print(style.dim("Conectando e validando origem e destino…"), file=output)
+    input_fn = TimedInput(IDLE_TIMEOUT_SECONDS) if input_fn is None else input_fn
     run = MigrationRun(
         args.credentials,
         DatabaseConnector() if connector is None else connector,
-        ConsoleSelector(output=output) if selector is None else selector,
+        ConsoleSelector(input_fn, output) if selector is None else selector,
     )
-    try:
-        result = run.execute()
-    except MigrationError as error:
-        print(f"{error_style.red('✘ Erro:')} {error}", file=error_output)
-        return 1
-    except (EOFError, KeyboardInterrupt):
-        print(error_style.yellow("\nSeleção cancelada."), file=error_output)
-        return 130
+    failed = False
+    kinds = None  # every kind in the first round
+    while True:
+        try:
+            result = run.execute(kinds)
+        except MigrationError as error:
+            print(f"{error_style.red('✘ Erro:')} {error}", file=error_output)
+            return 1
+        except InputTimeout:
+            return _end_idle(output, style, failed)
+        except (EOFError, KeyboardInterrupt):
+            print(error_style.yellow("\nSeleção cancelada."), file=error_output)
+            return 130
 
-    _print_result(result, output, style)
-    return int(any(item.status is MigrationStatus.FAILED for _, item in _migrations(result)))
+        _print_result(result, output, style)
+        failed |= any(item.status is MigrationStatus.FAILED for _, item in _migrations(result))
+        try:
+            kind = _next_kind(input_fn, output, style)
+        except InputTimeout:
+            return _end_idle(output, style, failed)
+        if kind is None:
+            print(style.dim("Sessão encerrada."), file=output)
+            return int(failed)
+        kinds = (kind,)
+
+
+def _next_kind(input_fn, output: TextIO, style: Style) -> ObjectKind | None:
+    """The kind the operator wants to migrate next; None to end the session."""
+    print(file=output)
+    while True:
+        try:
+            command = input_fn(_NEXT_PROMPT).strip().casefold()
+        except (EOFError, KeyboardInterrupt):
+            print(file=output)
+            return None
+        if command == "sair":
+            return None
+        if command in _KIND_COMMANDS:
+            return _KIND_COMMANDS[command]
+        if command:
+            print(style.red("  Comando inválido."), file=output)
+
+
+def _end_idle(output: TextIO, style: Style, failed: bool) -> int:
+    minutes = IDLE_TIMEOUT_SECONDS // 60
+    print(style.yellow(f"\nSem interação há {minutes} minutos; sessão encerrada."), file=output)
+    return int(failed)
 
 
 def _migrations(result: MigrationRunResult) -> list[tuple[ObjectKind, ObjectMigrationResult]]:

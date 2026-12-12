@@ -1,11 +1,13 @@
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from io import StringIO
 
 from pg_transpile.cli import main
+from pg_transpile.console import InputTimeout, TimedInput
 from pg_transpile.credentials import CredentialError
 from pg_transpile.errors import MigrationError
 from pg_transpile.migration_run import MigrationRun, ObjectKind, MigrationSelection
@@ -284,6 +286,7 @@ class MigrationRunTests(unittest.TestCase):
             selector=selector,
             output=output,
             error_output=error_output,
+            input_fn=scripted_input("sair"),
         )
 
         self.assertEqual(exit_code, 0)
@@ -293,6 +296,146 @@ class MigrationRunTests(unittest.TestCase):
         self.assertIn("✔ calculate_total  criada", output.getvalue())
         self.assertIn("Total: 1 criada · 0 já existiam · 0 falhas", output.getvalue())
         self.assertEqual(error_output.getvalue(), "")
+
+
+class InteractiveSessionTests(unittest.TestCase):
+    """After a migration the session waits for the next kind to migrate."""
+
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.credentials_path = Path(self.directory.name) / "credentials.json"
+        self.credentials_path.write_text(
+            json.dumps(
+                {
+                    "source": {"server": "s", "database": "d", "schema": "dbo", "user": "u", "password": "p"},
+                    "target": {"host": "h", "port": 5432, "database": "d", "schema": "public", "user": "u", "password": "p"},
+                }
+            )
+        )
+        self.source = FakeSource(
+            {
+                ObjectKind.FUNCTION: ("f1", "f2"),
+                ObjectKind.VIEW: ("v1",),
+                ObjectKind.PROCEDURE: ("p1",),
+            }
+        )
+        self.selector = FakeSelector({ObjectKind.FUNCTION: ("f1",)})
+        self.output = StringIO()
+        self.error_output = StringIO()
+
+    def run_session(self, *responses):
+        return main(
+            ["--credentials", str(self.credentials_path)],
+            connector=FakeConnector(self.source, FakeTarget()),
+            selector=self.selector,
+            output=self.output,
+            error_output=self.error_output,
+            input_fn=scripted_input(*responses),
+        )
+
+    def test_typing_a_kind_selects_and_migrates_only_that_kind_again(self):
+        self.selector.selections = {ObjectKind.FUNCTION: ("f1",)}
+        exit_code = self.run_session("function", "sair")
+
+        self.assertEqual(exit_code, 0)
+        self.assertEqual(
+            [kind for kind, _ in self.selector.calls],
+            [ObjectKind.FUNCTION, ObjectKind.VIEW, ObjectKind.PROCEDURE, ObjectKind.FUNCTION],
+        )
+        self.assertEqual(self.output.getvalue().count("Total: 1 criada"), 2)
+        self.assertIn("Sessão encerrada.", self.output.getvalue())
+
+    def test_kind_commands_ignore_case_and_accept_plurals(self):
+        self.run_session("VIEWS", "Procedure", "sair")
+
+        self.assertEqual(
+            [kind for kind, _ in self.selector.calls][3:], [ObjectKind.VIEW, ObjectKind.PROCEDURE]
+        )
+
+    def test_unknown_or_empty_command_asks_again(self):
+        self.run_session("", "tabela", "sair")
+
+        self.assertEqual(len(self.selector.calls), 3)
+        self.assertIn("Comando inválido", self.output.getvalue())
+
+    def test_end_of_input_ends_the_session(self):
+        self.assertEqual(self.run_session(), 0)
+        self.assertIn("Sessão encerrada.", self.output.getvalue())
+
+    def test_twenty_minutes_without_input_ends_the_session(self):
+        def idle(_prompt):
+            raise InputTimeout
+
+        exit_code = main(
+            ["--credentials", str(self.credentials_path)],
+            connector=FakeConnector(self.source, FakeTarget()),
+            selector=self.selector,
+            output=self.output,
+            error_output=self.error_output,
+            input_fn=idle,
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Sem interação há 20 minutos; sessão encerrada.", self.output.getvalue())
+
+    def test_timeout_during_selection_ends_the_session(self):
+        class IdleSelector:
+            def select(self, _kind, _names):
+                raise InputTimeout
+
+        exit_code = main(
+            ["--credentials", str(self.credentials_path)],
+            connector=FakeConnector(self.source, FakeTarget()),
+            selector=IdleSelector(),
+            output=self.output,
+            error_output=self.error_output,
+            input_fn=scripted_input(),
+        )
+
+        self.assertEqual(exit_code, 0)
+        self.assertIn("Sem interação há 20 minutos; sessão encerrada.", self.output.getvalue())
+
+    def test_exit_code_reports_a_failure_in_any_round(self):
+        self.source.definitions["f2"] = "CREATE FUNCTION dbo.f2( AS"
+        self.selector.selections = {ObjectKind.FUNCTION: ("f2",)}
+
+        exit_code = self.run_session("view", "sair")
+
+        self.assertEqual(exit_code, 1)
+
+
+class TimedInputTests(unittest.TestCase):
+    def test_returns_the_line_typed_in_time(self):
+        read = TimedInput(5, read_line=lambda prompt: prompt + "ok")
+        self.assertEqual(read("> "), "> ok")
+
+    def test_raises_timeout_when_nothing_is_typed(self):
+        release = threading.Event()
+        self.addCleanup(release.set)
+        read = TimedInput(0.05, read_line=lambda _prompt: release.wait() and "")
+        with self.assertRaises(InputTimeout):
+            read("> ")
+
+    def test_reraises_end_of_input(self):
+        def closed(_prompt):
+            raise EOFError
+
+        with self.assertRaises(EOFError):
+            TimedInput(5, read_line=closed)("> ")
+
+
+def scripted_input(*responses):
+    """input() that answers with ``responses`` and then reaches end of input."""
+    iterator = iter(responses)
+
+    def read(_prompt):
+        try:
+            return next(iterator)
+        except StopIteration:
+            raise EOFError from None
+
+    return read
 
 
 if __name__ == "__main__":

@@ -66,6 +66,16 @@ Each non-empty list (Functions, then Views, then Procedures) is shown in columns
 
 Selected objects keep the order of the list. Colors are used only in an interactive terminal and are turned off by `NO_COLOR`.
 
+### Migrating more in the same session
+
+After the report the session stays open and asks for the next kind to migrate:
+
+```
+Migrar mais (view, function, procedure; sair encerra): view
+```
+
+Typing `view`, `function` or `procedure` (any case; plural also accepted) shows that kind's list again, with the objects re-read from the source, then migrates the selection. Each round opens and closes its own connections, so an idle session holds none. The session ends on `sair`, at end of input (Ctrl+D), or after 20 minutes without a typed line at any prompt. The exit code is 1 if any round had a failure, otherwise 0. Ctrl+C during a selection still cancels with code 130.
+
 ## Architecture
 
 ```

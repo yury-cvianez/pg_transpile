@@ -105,13 +105,14 @@ class MigrationRun:
         self._connector = connector
         self._selector = selector
 
-    def execute(self) -> MigrationRunResult:
+    def execute(self, kinds: Sequence[ObjectKind] | None = None) -> MigrationRunResult:
+        """Select and migrate ``kinds`` (all, in dependency-friendly order, by default)."""
         credentials = load_credentials(self._credentials_path)
         with self._connector.connect(credentials) as (source, target):
             source.validate()
             target.validate()
-            selected: dict[ObjectKind, tuple[str, ...]] = {}
-            for kind in _KINDS:
+            selected: dict[ObjectKind, tuple[str, ...]] = {kind: () for kind in _KINDS}
+            for kind in _KINDS if kinds is None else kinds:
                 names = tuple(source.list_objects(kind))
                 choices = tuple(self._selector.select(kind, names)) if names else ()
                 _validate_selection(kind, names, choices)
