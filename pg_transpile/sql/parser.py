@@ -87,15 +87,14 @@ class Parser:
         return_type = self._parse_data_type()
         self._expect("AS")
         self._expect("BEGIN")
-        declarations = list(self._parse_declarations())
         statements = self._parse_block()
         self._expect("END")
-        declarations.extend(self._statement_declarations(statements))
-        self._validate_declarations(parameters, tuple(declarations))
+        declarations = self._statement_declarations(statements)
+        self._validate_declarations(parameters, declarations)
         if not self._statements_guarantee_return(statements):
             self._fail("Function deve terminar com RETURN")
         return ast.FunctionDefinition(
-            name, parameters, return_type, tuple(declarations), tuple(statements)
+            name, parameters, return_type, declarations, tuple(statements)
         )
 
     def _parse_block(self) -> list[ast.Statement]:
@@ -154,7 +153,7 @@ class Parser:
         if self._match("DECLARE"):
             if self._current().kind is not TokenKind.PARAMETER and self._peek(1).text.upper() == "CURSOR":
                 return self._parse_declare_cursor()
-            return ast.Declaration(self._parse_declaration_variables())
+            return self._parse_declaration()
         if self._match("OPEN"):
             declared = self._declared_cursor()
             if not (
@@ -379,7 +378,7 @@ class Parser:
             # Work committed in SQL Server must not be undone by a later error:
             # after COMMIT only statements that change no data (ADR 0002).
             if any(
-                not isinstance(statement, (ast.Query, ast.NoOp, ast.Assignment))
+                not isinstance(statement, (ast.Query, ast.NoOp, ast.Assignment, ast.Declaration))
                 for statement in body[commits[0] + 1 :]
             ):
                 self._fail_at(
@@ -579,27 +578,22 @@ class Parser:
         self._match(";")
         return tuple(statements)
 
-    def _parse_declarations(self) -> tuple[ast.LocalVariable, ...]:
+    def _parse_declaration(self) -> ast.Declaration:
         declarations = []
-        while (
-            self._current().text.upper() == "DECLARE"
-            and self._peek(1).kind is TokenKind.PARAMETER
-        ):
-            self._advance()
-            declarations.extend(self._parse_declaration_variables())
-        return tuple(declarations)
-
-    def _parse_declaration_variables(self) -> tuple[ast.LocalVariable, ...]:
-        declarations = []
+        initializers = []
         while True:
             variable = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após DECLARE")
             data_type = self._parse_data_type()
+            if self._match("="):
+                value = self._parse_expression()
+                target = ast.ParameterReference(variable.text, variable.start)
+                initializers.append(ast.Assignment(target, value))
             self._variable_types[variable.text.casefold()] = data_type
             declarations.append(ast.LocalVariable(variable.text, data_type, variable.start))
             if not self._match(","):
                 break
         self._expect(";")
-        return tuple(declarations)
+        return ast.Declaration(tuple(declarations), tuple(initializers))
 
     def _statement_declarations(
         self, statements: list[ast.Statement] | tuple[ast.Statement, ...]
@@ -692,7 +686,6 @@ class Parser:
         self._validate_parameters(parameters)
         self._expect("AS")
         self._expect("BEGIN")
-        declarations = list(self._parse_declarations())
         self._inside_procedure = True
         statements = self._parse_block()
         self._expect("END")
@@ -706,9 +699,9 @@ class Parser:
             # T-SQL drops #tables when the Procedure exits; an early RETURN
             # would skip the explicit DROP in PostgreSQL.
             self._fail("RETURN em Procedure que cria tabela temporária não é suportado")
-        declarations.extend(self._statement_declarations(statements))
-        self._validate_declarations(parameters, tuple(declarations))
-        return ast.ProcedureDefinition(name, parameters, tuple(declarations), tuple(statements))
+        declarations = self._statement_declarations(statements)
+        self._validate_declarations(parameters, declarations)
+        return ast.ProcedureDefinition(name, parameters, declarations, tuple(statements))
 
     def _validate_query_qualifiers(
         self,

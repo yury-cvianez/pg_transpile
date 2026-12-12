@@ -458,10 +458,14 @@ def _statement(
             local_variable_names=local_variable_names,
         )
 
-    if isinstance(statement, ast.Assignment):
+    if isinstance(statement, (ast.Assignment, ast.Declaration)):
+        assignments = (
+            statement.initializers if isinstance(statement, ast.Declaration) else (statement,)
+        )
         return [
-            f"{pad}{render_expression(statement.target)} := "
-            f"{render_expression(statement.value)};"
+            f"{pad}{render_expression(assignment.target)} := "
+            f"{render_expression(assignment.value)};"
+            for assignment in assignments
         ]
     if isinstance(statement, ast.Return):
         if statement.value is None:
@@ -478,7 +482,7 @@ def _statement(
             capture_row_count,
             render_select,
         )
-    if isinstance(statement, (ast.Declaration, ast.DeclareCursor, ast.DeallocateCursor)):
+    if isinstance(statement, (ast.DeclareCursor, ast.DeallocateCursor)):
         return []
     if isinstance(statement, ast.OpenCursor):
         query, _ = _aliased_select(statement.select)

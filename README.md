@@ -85,7 +85,7 @@ Read this before migrating. A created object means the definition was converted 
 - **Tables, data, indexes, constraints, sequences, triggers, types and permissions.** They must already exist in the target: every referenced table must be there before a View or routine that uses it (step 7 of [How it works](#how-it-works)).
 - **Existing objects are never replaced.** To migrate a fixed or changed object again, drop it in PostgreSQL first. This includes objects created by an older version of this tool with another shape (for example a Procedure that is now migrated as a Function).
 - **No execution or result comparison.** The tool does not run the created routines. Test them against the same data in both databases before switching an application over.
-- **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `DECLARE @x INT = value` (declare, then `SET`), `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
+- **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
 
 ### Callers must change: EXEC no longer works the same way
 

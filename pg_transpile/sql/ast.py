@@ -341,6 +341,8 @@ class Return:
 @dataclass(frozen=True)
 class Declaration:
     variables: tuple[LocalVariable, ...]
+    # DECLARE @x T = value: assigned where the DECLARE runs, in source order.
+    initializers: tuple[Assignment, ...] = ()
 
 
 @dataclass(frozen=True)

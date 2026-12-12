@@ -42,6 +42,44 @@ class WhileTests(unittest.TestCase):
             transpile_sql(procedure("WHILE @n > 0 BEGIN SELECT @n AS n; SET @n = @n - 1; END", "@n INT"))
 
 
+class DeclarationInitializerTests(unittest.TestCase):
+    def test_initializer_assigns_where_the_declare_runs(self):
+        converted = transpile_sql(
+            procedure(
+                "DECLARE @a INT = 0, @b DECIMAL(18,2) = 1.5; "
+                "SET @a = @a + 1; "
+                "WHILE @a < 3 BEGIN DECLARE @step INT = 1; SET @a = @a + @step; END;"
+            )
+        )
+
+        self.assertIn('    "a" INTEGER;', converted)
+        self.assertIn('    "step" INTEGER;', converted)
+        self.assertIn(
+            '    "__locals"."a" := 0;\n'
+            '    "__locals"."b" := 1.5;\n'
+            '    "__locals"."a" := "__locals"."a" + 1;\n',
+            converted,
+        )
+        # T-SQL runs the initializer on every pass through the DECLARE.
+        self.assertIn(
+            '    WHILE "__locals"."a" < 3 LOOP\n'
+            '        "__locals"."step" := 1;\n',
+            converted,
+        )
+
+    def test_initializer_in_function(self):
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN "
+            "DECLARE @n INT = 2; RETURN @n * 3; END"
+        )
+
+        self.assertIn(":= 2;", converted)
+
+    def test_rejects_rowcount_in_initializer(self):
+        with self.assertRaisesRegex(TranspileError, "@@ROWCOUNT só é suportado"):
+            transpile_sql(procedure("DELETE FROM dbo.Item; DECLARE @n INT = @@ROWCOUNT;"))
+
+
 class ExecuteTests(unittest.TestCase):
     def test_converts_exec_with_named_arguments_to_call(self):
         converted = transpile_sql(
