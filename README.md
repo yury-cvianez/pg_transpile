@@ -121,7 +121,9 @@ The parser converts:
   - Temporary tables, created with `CREATE TABLE #t` or `SELECT ... INTO #t`.
   - `SELECT @v = ...` assignments, which keep T-SQL semantics: zero rows leave the variables unchanged and the last row wins.
   - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.
-  - `CONVERT` and `OBJECT_ID('tempdb..#t')`.
+  - `CAST`, `CONVERT`, `OBJECT_ID('tempdb..#t')` and `DROP TABLE IF EXISTS #t`.
+  - `@@TRANCOUNT` outside `TRY`/`CATCH`, which is always 0 because the converted routine runs in the caller's transaction (docs/adr/0008).
+  - `DATETIME2` and `DATETIME2(7)` become `TIMESTAMP`, dropping the 7th fraction digit (docs/adr/0007).
   - Date functions `DATEADD`, `DATEDIFF`, `DATEPART`, `DATENAME`, `YEAR`/`MONTH`/`DAY`, `DATEFROMPARTS`, `EOMONTH`, `GETUTCDATE` and `FORMAT` with a date pattern, using the source server's `us_english` and `DATEFIRST 7` (docs/adr/0006).
   - Calls to other Procedures with `EXEC ... OUTPUT`.
   - `LOCAL` cursors with `FETCH NEXT` and `@@FETCH_STATUS`.

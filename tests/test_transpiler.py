@@ -342,11 +342,41 @@ END"""
 
         self.assertIn("RETURNS SMALLINT", transpile_sql(source))
 
-    def test_rejects_sql_server_datetime2_precision_not_representable_in_postgres(self):
-        source = "CREATE FUNCTION dbo.TimeValue() RETURNS DATETIME2 AS BEGIN RETURN NULL; END"
+    def test_datetime2_becomes_timestamp_keeping_representable_precision(self):
+        cases = {"DATETIME2": "TIMESTAMP", "DATETIME2(7)": "TIMESTAMP", "DATETIME2(3)": "TIMESTAMP(3)"}
+        for source_type, target_type in cases.items():
+            source = f"CREATE FUNCTION dbo.TimeValue() RETURNS {source_type} AS BEGIN RETURN NULL; END"
+            with self.subTest(source_type=source_type):
+                self.assertIn(f"RETURNS {target_type}\n", transpile_sql(source))
 
-        with self.assertRaisesRegex(TranspileError, "Precisão do tipo SQL Server não suportada"):
-            transpile_sql(source)
+    def test_result_metadata_datetime2_becomes_timestamp(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p AS BEGIN SELECT SYSDATETIME() AS agora; END",
+            procedure_result_columns=(("agora", "datetime2(7)"),),
+        )
+
+        self.assertIn('RETURNS TABLE ("agora" TIMESTAMP)', converted)
+
+    def test_cast_converts_any_expression(self):
+        source = (
+            "CREATE FUNCTION dbo.f(@d DATE) RETURNS DATE AS BEGIN "
+            "RETURN ISNULL(@d, CAST(GETDATE() AS DATE)); END"
+        )
+
+        self.assertIn('SELECT coalesce("d", CAST(now() AS DATE))', transpile_sql(source))
+
+    def test_cast_inside_function_arguments_and_to_datetime2(self):
+        source = (
+            "CREATE FUNCTION dbo.f(@d DATE) RETURNS INT AS BEGIN "
+            "RETURN DATEDIFF(HOUR, CAST(@d AS DATETIME2), SYSDATETIME()); END"
+        )
+
+        self.assertIn('date_trunc(\'hour\', CAST(CAST("d" AS TIMESTAMP) AS TIMESTAMP))', transpile_sql(source))
+
+    def test_rejects_cast_to_bit(self):
+        # SQL Server maps any non-zero value to 1; a plain cast would keep it.
+        with self.assertRaisesRegex(TranspileError, "CAST para BIT"):
+            transpile_sql("CREATE FUNCTION dbo.f(@n INT) RETURNS BIT AS BEGIN RETURN CAST(@n AS BIT); END")
 
     def test_converts_view_with_basic_select(self):
         source = """CREATE VIEW dbo.ActiveCustomers

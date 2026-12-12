@@ -361,6 +361,7 @@ class CreateTempTableAs:
 @dataclass(frozen=True)
 class DropTable:
     table: Identifier
+    if_exists: bool = False
 
 
 @dataclass(frozen=True)

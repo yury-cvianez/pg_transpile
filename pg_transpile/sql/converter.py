@@ -515,6 +515,9 @@ def _statement(
         table = _identifier(
             statement.table, source_schema, target_schema, source=source, qualify=True
         )
+        if statement.if_exists:
+            # Qualified so a missing temp table never resolves to a permanent one.
+            return [f"{pad}DROP TABLE IF EXISTS pg_temp.{table};"]
         return [f"{pad}DROP TABLE {table};"]
     if isinstance(statement, ast.Query):
         if function_result:
@@ -887,7 +890,7 @@ def postgres_data_type_from_sqlserver(type_name: str, source: str = "") -> str:
         return "NUMERIC(10, 4)"
     if name in {"FLOAT", "BINARY", "VARBINARY", "UNIQUEIDENTIFIER", "TINYINT"}:
         arguments = ()
-    if name in {"DATETIME2", "TIME"}:
+    if name == "TIME":
         precision = arguments[0] if arguments else 7
         if precision > 6:
             raise TranspileError(
@@ -937,14 +940,9 @@ def _declarations(
 
 
 def _data_type(data_type: ast.DataType, source: str) -> str:
-    if data_type.name == "DATETIME2":
-        precision = data_type.arguments[0] if data_type.arguments else 7
-        if precision > 6:
-            raise TranspileError(
-                f"Precisão do tipo SQL Server não suportada: DATETIME2({precision})",
-                source,
-                data_type.position,
-            )
+    if data_type.name == "DATETIME2" and (not data_type.arguments or data_type.arguments[0] > 6):
+        # PostgreSQL keeps microseconds: the 7th digit (100 ns) is dropped (ADR 0007).
+        return "TIMESTAMP"
     name = _TYPE_NAMES.get(data_type.name)
     if name is None:
         raise TranspileError(

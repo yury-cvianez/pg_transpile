@@ -26,6 +26,7 @@ class Parser:
         self._cursors: dict[str, ast.DeclareCursor] = {}
         self._fetch_seen = False
         self._catch_depth = 0
+        self._try_depth = 0
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -221,9 +222,18 @@ class Parser:
             return ast.CreateTempTable(table, tuple(columns))
         if self._match("DROP"):
             self._expect("TABLE")
+            if_exists = self._match("IF")
+            if if_exists:
+                self._expect("EXISTS")
             table = self._parse_identifier()
+            if if_exists and not table.parts[-1].startswith("#"):
+                # A permanent table would become a Dependência, required exactly
+                # when IF EXISTS says it may be missing.
+                self._fail_at(
+                    "DROP TABLE IF EXISTS só é suportado para tabela temporária", table.position
+                )
             self._expect(";")
-            return ast.DropTable(table)
+            return ast.DropTable(table, if_exists)
         offset = 2 if self._peek(1).text.upper() == "DISTINCT" else 1
         if (
             keyword == "SELECT"
@@ -291,6 +301,7 @@ class Parser:
         """BEGIN TRY ... END TRY BEGIN CATCH ... END CATCH (ADR 0002)."""
         start = self._expect("BEGIN")
         self._expect("TRY")
+        self._try_depth += 1
         try_statements = self._parse_block()
         self._expect("END")
         self._expect("TRY")
@@ -299,6 +310,7 @@ class Parser:
         self._catch_depth += 1
         catch_statements = self._parse_block()
         self._catch_depth -= 1
+        self._try_depth -= 1
         self._expect("END")
         self._expect("CATCH")
         self._match(";")
@@ -1002,7 +1014,15 @@ class Parser:
             self._advance()
             return ast.FetchStatus(token.start)
         if token.kind is TokenKind.GLOBAL_VARIABLE and upper == "TRANCOUNT":
-            self._fail("@@TRANCOUNT só é suportado em IF @@TRANCOUNT > 0 ROLLBACK", token)
+            if self._try_depth:
+                self._fail(
+                    "@@TRANCOUNT em BEGIN TRY/CATCH só é suportado em IF @@TRANCOUNT > 0 ROLLBACK",
+                    token,
+                )
+            # Outside TRY/CATCH the converted routine has no transaction of its
+            # own: it runs in the caller's and never commits (ADR 0008).
+            self._advance()
+            return ast.Literal("0")
         if token.kind is TokenKind.GLOBAL_VARIABLE:
             if upper != "ROWCOUNT":
                 self._fail(f"Variável global @@{token.text} não é suportada", token)
@@ -1026,6 +1046,8 @@ class Parser:
         if token.kind is not TokenKind.QUOTED_IDENTIFIER and self._peek(1).text == "(":
             if upper == "CONVERT":
                 return self._parse_convert()
+            if upper == "CAST":
+                return self._parse_cast()
             if upper == "SCOPE_IDENTITY":
                 return self._parse_scope_identity()
         if token.kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER} or (
@@ -1061,6 +1083,19 @@ class Parser:
         expression = self._parse_expression()
         if self._current().text == ",":
             self._fail("CONVERT com estilo não é suportado")
+        self._expect(")")
+        return ast.Cast(expression, data_type)
+
+    def _parse_cast(self) -> ast.Cast:
+        """CAST(expression AS type)."""
+        self._advance()
+        self._expect("(")
+        expression = self._parse_expression()
+        self._expect("AS")
+        data_type = self._parse_data_type()
+        if data_type.name == "BIT":
+            # SQL Server maps any non-zero value to 1; a plain cast would keep it.
+            self._fail_at("CAST para BIT não é suportado", data_type.position)
         self._expect(")")
         return ast.Cast(expression, data_type)
 

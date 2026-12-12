@@ -154,6 +154,15 @@ class TemporaryTableTests(unittest.TestCase):
             converted,
         )
 
+    def test_drop_table_if_exists_targets_session_temp_schema(self):
+        converted = transpile_sql(procedure("DROP TABLE IF EXISTS #Vendas;"))
+
+        self.assertIn('    DROP TABLE IF EXISTS pg_temp."Vendas";\n', converted)
+
+    def test_rejects_drop_table_if_exists_of_permanent_table(self):
+        with self.assertRaisesRegex(TranspileError, "DROP TABLE IF EXISTS só é suportado para tabela temporária"):
+            transpile_sql(procedure("DROP TABLE IF EXISTS dbo.Log;"))
+
     def test_rejects_object_id_of_other_objects(self):
         for call in ("OBJECT_ID('dbo.T')", "OBJECT_ID('tempdb..#T', 'U')", "OBJECT_ID('tempdb..##T')"):
             with self.subTest(call=call), self.assertRaisesRegex(TranspileError, "OBJECT_ID"):
@@ -306,6 +315,16 @@ class UpdateFromTests(unittest.TestCase):
                 transpile_sql(procedure(body))
 
 
+class TranCountTests(unittest.TestCase):
+    def test_trancount_outside_try_is_zero(self):
+        # The converted routine never opens or commits a transaction (ADR 0008).
+        converted = transpile_sql(
+            procedure("IF @@TRANCOUNT > 0 THROW 52004, 'fora de transação', 1; SET @n = 1;", "@n INT OUTPUT")
+        )
+
+        self.assertIn("    IF 0 > 0 THEN\n", converted)
+
+
 class TryCatchTests(unittest.TestCase):
     def test_converts_transactional_try_catch_to_exception_block(self):
         converted = transpile_sql(
@@ -367,7 +386,8 @@ class TryCatchTests(unittest.TestCase):
             "BEGIN TRY DELETE FROM dbo.T; END TRY BEGIN CATCH SET @n = 1; END CATCH": "sem transação",
             f"BEGIN TRY BEGIN TRY SET @n = 1; END TRY BEGIN CATCH THROW; END CATCH END TRY {rollback}": "aninhado",
             "THROW;": "THROW sem argumentos só é suportado em BEGIN CATCH",
-            "IF @@TRANCOUNT = 1 SET @n = 1;": "@@TRANCOUNT só é suportado",
+            "BEGIN TRY SET @n = @@TRANCOUNT; END TRY BEGIN CATCH THROW; END CATCH": "@@TRANCOUNT",
+            f"BEGIN TRY {tran} END TRY BEGIN CATCH ROLLBACK; SET @n = @@TRANCOUNT; END CATCH": "@@TRANCOUNT",
         }
         for body, message in cases.items():
             with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
