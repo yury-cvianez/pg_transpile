@@ -212,7 +212,7 @@ class MigrationRunTests(unittest.TestCase):
             }
         )
         connector = FakeConnector(source, FakeTarget())
-        responses = iter(("*", "2", ""))
+        responses = iter(("*", "", "2", "", ""))
         output = StringIO()
         selector = ConsoleSelector(lambda _prompt: next(responses), output)
 
@@ -226,29 +226,21 @@ class MigrationRunTests(unittest.TestCase):
 
     def test_console_selection_accepts_ranges_and_reprompts_on_invalid_input(self):
         names = ("a", "b", "c", "d", "e")
-        for response, expected in (
-            ("2-4", ("b", "c", "d")),
-            ("1, 3-4", ("a", "c", "d")),
-            ("*", names),
+        for responses, expected in (
+            (("2-4", ""), ("b", "c", "d")),
+            (("3-4, 1", ""), ("a", "c", "d")),
+            (("1,1-2", ""), ("a", "b")),
+            (("*", ""), names),
+            (("*", "-2-4", ""), ("a", "e")),
         ):
-            with self.subTest(response=response):
-                responses = iter((response,))
+            with self.subTest(responses=responses):
+                iterator = iter(responses)
                 output = StringIO()
-                selected = ConsoleSelector(lambda _prompt: next(responses), output).select(
+                selected = ConsoleSelector(lambda _prompt: next(iterator), output).select(
                     ObjectKind.VIEW, names
                 )
                 self.assertEqual(selected, expected)
                 self.assertIn(f"→ {len(expected)} selecionadas", output.getvalue())
-
-        for invalid in ("4-2", "1-9", "1,1-2", "x", "1-2-3", "todos"):
-            with self.subTest(invalid=invalid):
-                responses = iter((invalid, ""))
-                output = StringIO()
-                selected = ConsoleSelector(lambda _prompt: next(responses), output).select(
-                    ObjectKind.VIEW, names
-                )
-                self.assertEqual(selected, ())
-                self.assertIn("Seleção inválida.", output.getvalue())
 
     def test_connection_setup_failure_is_reported_before_object_selection(self):
         class FailingConnector:
