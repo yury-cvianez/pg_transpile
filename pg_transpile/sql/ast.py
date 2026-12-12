@@ -475,3 +475,44 @@ class ProcedureDefinition:
 
 
 Definition = None | FunctionDefinition | ViewDefinition | ProcedureDefinition
+
+
+def child_expressions(expression: Expression) -> tuple[Expression, ...]:
+    """The expressions directly inside ``expression``, subqueries included."""
+    if isinstance(expression, UnaryExpression):
+        return (expression.operand,)
+    if isinstance(expression, BinaryExpression):
+        return (expression.left, expression.right)
+    if isinstance(expression, BetweenExpression):
+        return (expression.expression, expression.lower, expression.upper)
+    if isinstance(expression, InExpression):
+        return (expression.expression, *expression.values)
+    if isinstance(expression, IsNull):
+        return (expression.expression,)
+    if isinstance(expression, FunctionCall):
+        return (
+            *expression.arguments,
+            *(item.expression for item in expression.window_order or ()),
+        )
+    if isinstance(expression, Cast):
+        return (expression.expression,)
+    if isinstance(expression, CaseExpression):
+        return (
+            expression.operand,
+            *(part for branch in expression.branches for part in branch),
+            expression.else_expression,
+        )
+    if isinstance(expression, Subquery):
+        return query_expressions(expression.select)
+    return ()
+
+
+def query_expressions(query: SelectStatement) -> tuple[Expression, ...]:
+    """The expressions a SELECT evaluates, without those of its CTEs."""
+    return (
+        *(item.expression for item in query.items),
+        *(join.condition for join in query.joins),
+        query.predicate,
+        *query.group_by,
+        *(item.expression for item in query.order_by),
+    )

@@ -435,6 +435,19 @@ END"""
             with self.subTest(query=query), self.assertRaisesRegex(TranspileError, message):
                 transpile_sql(f"CREATE VIEW dbo.v AS {query}")
 
+    def test_rejects_effects_and_self_reads_inside_subqueries(self):
+        cases = {
+            "DELETE FROM dbo.T; SET @n = (SELECT @@ROWCOUNT);": "@@ROWCOUNT",
+            "SELECT @n = (SELECT @n + T.a) FROM dbo.T T;": "lê a própria variável @n",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(f"CREATE PROCEDURE dbo.p @n INT OUTPUT AS BEGIN {body} END")
+
+    def test_rejects_count_distinct_wildcard(self):
+        with self.assertRaisesRegex(TranspileError, "DISTINCT exige uma expressão"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT COUNT(DISTINCT *) AS n FROM dbo.T")
+
     def test_rejects_distinct_outside_aggregates(self):
         with self.assertRaisesRegex(TranspileError, "DISTINCT só é suportado em COUNT, SUM, AVG, MIN e MAX"):
             transpile_sql("CREATE VIEW dbo.v AS SELECT UPPER(DISTINCT P.Nome) AS n FROM dbo.Pedidos P")

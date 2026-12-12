@@ -815,31 +815,9 @@ def _reads_row_count(statement: ast.Statement) -> bool:
 
 
 def _contains_row_count(expression: ast.Expression) -> bool:
-    if isinstance(expression, ast.RowCount):
-        return True
-    if isinstance(expression, ast.UnaryExpression):
-        children = (expression.operand,)
-    elif isinstance(expression, ast.BinaryExpression):
-        children = (expression.left, expression.right)
-    elif isinstance(expression, ast.BetweenExpression):
-        children = (expression.expression, expression.lower, expression.upper)
-    elif isinstance(expression, ast.InExpression):
-        children = (expression.expression, *expression.values)
-    elif isinstance(expression, ast.IsNull):
-        children = (expression.expression,)
-    elif isinstance(expression, ast.FunctionCall):
-        children = expression.arguments
-    elif isinstance(expression, ast.Cast):
-        children = (expression.expression,)
-    elif isinstance(expression, ast.CaseExpression):
-        children = (
-            expression.operand,
-            *(part for branch in expression.branches for part in branch),
-            expression.else_expression,
-        )
-    else:
-        children = ()
-    return any(_contains_row_count(child) for child in children)
+    return isinstance(expression, ast.RowCount) or any(
+        _contains_row_count(child) for child in ast.child_expressions(expression)
+    )
 
 
 def _parameter(

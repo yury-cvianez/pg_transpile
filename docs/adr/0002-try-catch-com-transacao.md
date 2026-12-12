@@ -28,7 +28,7 @@ Fora desse padrão, comandos de transação, `@@TRANCOUNT` e DML dentro do CATCH
 
 Atualização de 2026-12-12. Um `BEGIN TRY` sem transação também aceita operações em tabela temporária (`CREATE TABLE #t`, `SELECT … INTO #t`, `DROP TABLE [IF EXISTS] #t`, DML em `#t`) e `SELECT` de resultado, desde que o `BEGIN CATCH` termine com `THROW`. Nesse caso a rotina termina com erro nos dois bancos: as tabelas temporárias somem e quem chama recebe o erro, então o que o bloco `EXCEPTION` desfaz nunca é observado. Sem esse `THROW`, continua rejeitado, porque o PostgreSQL desfaria a tabela temporária e fecharia o cursor de resultado enquanto a rotina seguiria executando.
 
-Operações em tabela temporária dentro do `BEGIN CATCH` são sempre aceitas, porque não deixam efeito observável depois da rotina.
+No `BEGIN CATCH`, só `DROP TABLE IF EXISTS #t` é aceito. O PostgreSQL desfaz o bloco antes de executar o `EXCEPTION`, então uma tabela temporária criada no `TRY` já não existe no `CATCH`. Ler, alterar ou remover sem `IF EXISTS` daria um erro diferente do original, e criar uma tabela temporária teria efeito diferente do SQL Server. `DROP TABLE IF EXISTS` tem o mesmo resultado final nos dois bancos.
 
 ## Consequências
 

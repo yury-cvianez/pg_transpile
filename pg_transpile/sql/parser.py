@@ -381,8 +381,10 @@ class Parser:
             )
         if self._contains(
             catch_statements,
+            # PostgreSQL undoes the TRY before CATCH runs, so a #table made
+            # there is already gone; only a drop that tolerates that is safe.
             lambda statement: isinstance(statement, (*ast.DATA_CHANGING_STATEMENTS, ast.Query))
-            and not ast.changes_only_temporary_table(statement),
+            and not (isinstance(statement, ast.DropTable) and statement.if_exists),
         ):
             self._fail_at(
                 "Comando que altera dados ou retorna resultado em BEGIN CATCH não é suportado",
@@ -584,29 +586,7 @@ class Parser:
     ) -> ast.ParameterReference | None:
         if isinstance(expression, ast.ParameterReference):
             return expression if expression.name.casefold() in names else None
-        if isinstance(expression, ast.UnaryExpression):
-            children = (expression.operand,)
-        elif isinstance(expression, ast.BinaryExpression):
-            children = (expression.left, expression.right)
-        elif isinstance(expression, ast.BetweenExpression):
-            children = (expression.expression, expression.lower, expression.upper)
-        elif isinstance(expression, ast.InExpression):
-            children = (expression.expression, *expression.values)
-        elif isinstance(expression, ast.IsNull):
-            children = (expression.expression,)
-        elif isinstance(expression, ast.FunctionCall):
-            children = expression.arguments
-        elif isinstance(expression, ast.Cast):
-            children = (expression.expression,)
-        elif isinstance(expression, ast.CaseExpression):
-            children = (
-                expression.operand,
-                *(part for branch in expression.branches for part in branch),
-                expression.else_expression,
-            )
-        else:
-            children = ()
-        for child in children:
+        for child in ast.child_expressions(expression):
             found = self._find_parameter_reference(child, names)
             if found is not None:
                 return found
@@ -1065,7 +1045,12 @@ class Parser:
         if self._match("("):
             if self._current().text.upper() == "SELECT":
                 subquery_start = self._current()
-                select = self._parse_select()
+                # @@ROWCOUNT reads the statement before; a subquery is not one.
+                effects_source, self._effects_source = self._effects_source, None
+                try:
+                    select = self._parse_select()
+                finally:
+                    self._effects_source = effects_source
                 if len(select.items) != 1 or isinstance(select.items[0].expression, ast.Wildcard):
                     self._fail_at("Subconsulta escalar deve retornar uma coluna", subquery_start.start)
                 self._expect(")")
@@ -1105,6 +1090,8 @@ class Parser:
                             break
                         self._expect(",")
                 window_order = self._parse_window_order() if self._match("OVER") else None
+                if distinct and any(isinstance(argument, ast.Wildcard) for argument in arguments):
+                    self._fail_at("DISTINCT exige uma expressão, não *", token.start)
                 if distinct and window_order is not None:
                     # PostgreSQL has no DISTINCT in window aggregates.
                     self._fail_at("Agregação DISTINCT com OVER não é suportada", token.start)

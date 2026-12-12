@@ -395,6 +395,10 @@ class TryCatchTests(unittest.TestCase):
             # A permanent table change survives the error in SQL Server.
             "BEGIN TRY DELETE FROM dbo.T; END TRY BEGIN CATCH THROW; END CATCH": "sem transação",
             "BEGIN TRY SET @n = 1; END TRY BEGIN CATCH DELETE FROM dbo.T; THROW; END CATCH": "BEGIN CATCH",
+            # PostgreSQL undoes the TRY before CATCH runs: a #table made there is gone.
+            "BEGIN TRY SELECT 1 AS a INTO #t; END TRY BEGIN CATCH DROP TABLE #t; THROW; END CATCH": "BEGIN CATCH",
+            "BEGIN TRY SET @n = 1; END TRY BEGIN CATCH CREATE TABLE #t (a INT); THROW; END CATCH": "BEGIN CATCH",
+            "BEGIN TRY SET @n = 1; END TRY BEGIN CATCH INSERT INTO #t (a) VALUES (1); THROW; END CATCH": "BEGIN CATCH",
         }
         for body, message in cases.items():
             with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
