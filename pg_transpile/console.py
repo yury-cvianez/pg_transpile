@@ -1,9 +1,7 @@
 """Terminal styling and input shared by the selection prompts, the session and the report."""
 
 import os
-import queue
 import sys
-import threading
 from collections.abc import Callable
 from typing import TextIO
 
@@ -33,59 +31,51 @@ class InputTimeout(Exception):
 
 
 class TimedInput:
-    """input() that gives up after ``timeout`` seconds without a line.
+    """input() that gives up after ``timeout`` seconds without a typed line.
 
-    The line is read in a daemon thread so the wait can time out on any
-    platform, keeping input()'s line editing. A timed-out read is left blocked
-    in its thread: the caller ends the process, which ends the thread. readline
-    holds the terminal without echo while it reads, so an abandoned read (time
-    out or Ctrl+C) restores the terminal settings saved before it.
+    On a POSIX terminal it waits with select() until a line is ready, then
+    reads it with input(). A terminal in canonical mode becomes readable only
+    on Enter (or Ctrl+D), so the read never blocks and nothing is left reading
+    stdin after a timeout. Elsewhere (pipes, Windows) it reads without a limit:
+    a pipe ends at end of input, and select() does not work on a Windows console.
     """
 
-    def __init__(self, timeout: float, read_line: Callable[[str], str] = input) -> None:
+    def __init__(
+        self,
+        timeout: float,
+        read_line: Callable[[str], str] = input,
+        wait_for_line: Callable[[float], bool] | None = None,
+        output: TextIO | None = None,
+    ) -> None:
         self._timeout = timeout
         self._read_line = read_line
+        self._wait_for_line = _terminal_wait() if wait_for_line is None else wait_for_line
+        self._output = output
 
     def __call__(self, prompt: str) -> str:
-        answer: queue.Queue = queue.Queue(maxsize=1)
-
-        def read() -> None:
-            try:
-                answer.put((True, self._read_line(prompt)))
-            except BaseException as error:  # EOFError, or a closed stdin
-                answer.put((False, error))
-
-        saved = _terminal_settings()
-        threading.Thread(target=read, daemon=True).start()
-        try:
-            ok, value = answer.get(timeout=self._timeout)
-        except queue.Empty:
-            _restore_terminal(saved)
-            raise InputTimeout from None
-        except BaseException:
-            _restore_terminal(saved)
-            raise
-        if not ok:
-            raise value
-        return value
+        if self._wait_for_line is None:
+            return self._read_line(prompt)
+        output = sys.stdout if self._output is None else self._output
+        output.write(prompt)
+        output.flush()
+        if not self._wait_for_line(self._timeout):
+            raise InputTimeout
+        return self._read_line("")
 
 
-def _terminal_settings():
-    """stdin's terminal attributes; None off a terminal or without termios."""
-    try:
-        import termios
-
-        return termios.tcgetattr(sys.stdin.fileno())
-    except (ImportError, OSError, ValueError, AttributeError):
+def _terminal_wait() -> Callable[[float], bool] | None:
+    """select() on stdin when it is a POSIX terminal; None otherwise."""
+    if os.name != "posix":
         return None
-
-
-def _restore_terminal(settings) -> None:
-    if settings is None:
-        return
-    import termios
-
     try:
-        termios.tcsetattr(sys.stdin.fileno(), termios.TCSANOW, settings)
-    except (OSError, ValueError):
-        pass
+        if not sys.stdin.isatty():
+            return None
+    except (AttributeError, ValueError):
+        return None
+    import select
+
+    def wait(timeout: float) -> bool:
+        ready, _, _ = select.select([sys.stdin], [], [], timeout)
+        return bool(ready)
+
+    return wait

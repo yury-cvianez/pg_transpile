@@ -141,6 +141,7 @@ class FunctionMigrationTests(unittest.TestCase):
             selector=SelectFunctions(),
             output=output,
             error_output=error_output,
+            input_fn=end_of_input,
         )
 
         self.assertEqual(exit_code, 1)
@@ -149,6 +150,11 @@ class FunctionMigrationTests(unittest.TestCase):
         self.assertIn("syntax error near", output.getvalue())
         self.assertEqual(len(target.created), 1)
         self.assertEqual(error_output.getvalue(), "")
+
+
+def end_of_input(_prompt):
+    """The operator ends the session after the first run (Ctrl+D)."""
+    raise EOFError
 
 
 if __name__ == "__main__":

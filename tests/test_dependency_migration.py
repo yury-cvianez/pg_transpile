@@ -268,6 +268,7 @@ class DependencyMigrationTests(unittest.TestCase):
             selector=SelectAll(),
             output=output,
             error_output=StringIO(),
+            input_fn=end_of_input,
         )
 
         self.assertEqual(exit_code, 1)
@@ -279,6 +280,11 @@ class DependencyMigrationTests(unittest.TestCase):
             output.getvalue(),
         )
         self.assertIn("Total: 0 criadas · 0 já existiam · 1 falha", output.getvalue())
+
+
+def end_of_input(_prompt):
+    """The operator ends the session after the first run (Ctrl+D)."""
+    raise EOFError
 
 
 if __name__ == "__main__":

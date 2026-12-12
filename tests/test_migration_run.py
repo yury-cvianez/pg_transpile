@@ -1,10 +1,11 @@
 import json
 import tempfile
-import threading
+import sys
 import unittest
 from contextlib import contextmanager
 from pathlib import Path
 from io import StringIO
+from unittest import mock
 
 from pg_transpile.cli import main
 from pg_transpile.console import InputTimeout, TimedInput
@@ -406,23 +407,32 @@ class InteractiveSessionTests(unittest.TestCase):
 
 
 class TimedInputTests(unittest.TestCase):
-    def test_returns_the_line_typed_in_time(self):
-        read = TimedInput(5, read_line=lambda prompt: prompt + "ok")
-        self.assertEqual(read("> "), "> ok")
+    def test_reads_the_line_once_one_is_ready(self):
+        output = StringIO()
+        prompts = []
+        read = TimedInput(
+            5,
+            read_line=lambda prompt: prompts.append(prompt) or "view",
+            wait_for_line=lambda timeout: timeout == 5,
+            output=output,
+        )
 
-    def test_raises_timeout_when_nothing_is_typed(self):
-        release = threading.Event()
-        self.addCleanup(release.set)
-        read = TimedInput(0.05, read_line=lambda _prompt: release.wait() and "")
+        self.assertEqual(read("> "), "view")
+        self.assertEqual(output.getvalue(), "> ")
+        self.assertEqual(prompts, [""])
+
+    def test_raises_timeout_when_no_line_arrives(self):
+        def unexpected_read(_prompt):
+            raise AssertionError("must not read after a timeout")
+
+        read = TimedInput(5, read_line=unexpected_read, wait_for_line=lambda _t: False, output=StringIO())
         with self.assertRaises(InputTimeout):
             read("> ")
 
-    def test_reraises_end_of_input(self):
-        def closed(_prompt):
-            raise EOFError
-
-        with self.assertRaises(EOFError):
-            TimedInput(5, read_line=closed)("> ")
+    def test_off_a_terminal_reads_without_limit(self):
+        with mock.patch.object(sys, "stdin", StringIO("x\n")):
+            read = TimedInput(5, read_line=lambda prompt: prompt + "ok")
+        self.assertEqual(read("> "), "> ok")
 
 
 def scripted_input(*responses):

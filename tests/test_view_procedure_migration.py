@@ -303,6 +303,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
             selector=SelectProcedures(),
             output=output,
             error_output=StringIO(),
+            input_fn=end_of_input,
         )
 
         self.assertEqual(exit_code, 0)
@@ -320,6 +321,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
             selector=SelectAll(),
             output=output,
             error_output=error_output,
+            input_fn=end_of_input,
         )
 
         self.assertEqual(exit_code, 1)
@@ -338,6 +340,11 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         self.assertEqual(error_output.getvalue(), "")
         self.assertEqual(len(target.created_views), 1)
         self.assertEqual(len(target.created_procedures), 2)
+
+
+def end_of_input(_prompt):
+    """The operator ends the session after the first run (Ctrl+D)."""
+    raise EOFError
 
 
 if __name__ == "__main__":
