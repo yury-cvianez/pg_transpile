@@ -471,6 +471,38 @@ END"""
 
         self.assertIn('RETURNS TABLE ("x" INTEGER, "maior" VARCHAR(10), "n" INTEGER)', converted)
 
+    def test_result_types_resolve_columns_by_table_alias(self):
+        tables = "CREATE TABLE #a (y INT); CREATE TABLE #b (y VARCHAR(5), x VARCHAR(5)); "
+        cases = {
+            # Correlated: A.y is #a's column, not the subquery's #b.y.
+            "SELECT (SELECT MAX(A.y) FROM #b B) AS m FROM #a A;": '"m" INTEGER',
+            # Joined table inside the subquery.
+            "SELECT (SELECT MAX(B.x) FROM #a A INNER JOIN #b B ON B.y = A.y) AS m FROM #a A;": '"m" VARCHAR(5)',
+            # Joined table in the outer query.
+            "SELECT B.y FROM #a A INNER JOIN #b B ON B.y = A.y;": '"y" VARCHAR(5)',
+        }
+        for query, column in cases.items():
+            with self.subTest(query=query):
+                converted = transpile_sql(f"CREATE PROCEDURE dbo.p AS BEGIN {tables}{query} END")
+                self.assertIn(f"RETURNS TABLE ({column})", converted)
+
+    def test_result_types_never_guess_permanent_or_ambiguous_columns(self):
+        tables = "CREATE TABLE #a (y INT); CREATE TABLE #b (y VARCHAR(5)); "
+        for query in (
+            "SELECT (SELECT MAX(T.y) FROM dbo.a T) AS m FROM #a A;",  # dbo.a is not #a
+            "SELECT y FROM #a A INNER JOIN #b B ON B.y = A.y;",  # unqualified, in both
+            "SELECT T.y FROM dbo.T T INNER JOIN #a A ON A.y = T.y;",
+        ):
+            with self.subTest(query=query), self.assertRaisesRegex(TranspileError, "Metadados SQL Server"):
+                transpile_sql(f"CREATE PROCEDURE dbo.p AS BEGIN {tables}{query} END")
+
+    def test_keyword_column_alias_without_as(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT T.a Data, T.b Year FROM dbo.T T"
+        )
+
+        self.assertIn('SELECT "T"."a" AS "Data", "T"."b" AS "Year"', converted)
+
     def test_rejects_scalar_subquery_with_several_columns_or_unknown_alias(self):
         cases = {
             "SELECT (SELECT 1 AS a, 2 AS b) AS x FROM dbo.T T": "Subconsulta escalar deve retornar uma coluna",

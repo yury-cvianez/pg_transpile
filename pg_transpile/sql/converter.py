@@ -1548,17 +1548,10 @@ def _infer_procedure_result_columns(
                 collect_tables(statement.else_statements)
 
     collect_tables(definition.statements)
-
-    def temporary_columns(select: ast.SelectStatement) -> tuple[ast.ColumnDefinition, ...]:
-        if select.source is None:
-            return ()
-        return temporary_tables.get(select.source.name.parts[-1].lstrip("#").casefold(), ())
-
-    def columns_of(select: ast.SelectStatement) -> dict[str, ast.ColumnDefinition]:
-        return {column.name.parts[-1].casefold(): column for column in temporary_columns(select)}
-
-    source_columns = temporary_columns(query)
-    columns_by_name = columns_of(query)
+    scope = _ColumnScope.of(query, temporary_tables)
+    source_columns = (
+        scope.single_table_columns() if query.source is not None and not query.joins else ()
+    )
     variable_types = {
         variable.name.casefold(): variable.data_type
         for variable in (*definition.parameters, *definition.declarations)
@@ -1590,9 +1583,7 @@ def _infer_procedure_result_columns(
                 name = expression.name.parts[-1].lower()
             else:
                 name = f"column_{len(result) + 1}"
-            type_name = _infer_result_expression_type(
-                expression, columns_by_name, variable_types, source, columns_of
-            )
+            type_name = _infer_result_expression_type(expression, scope, variable_types, source)
             if name.casefold() in {column_name.casefold() for column_name, _ in result}:
                 raise TranspileError(f"Coluna de resultado duplicada: {name}", source, 0)
             result.append((name, type_name))
@@ -1601,17 +1592,72 @@ def _infer_procedure_result_columns(
     return tuple(result)
 
 
+@dataclasses.dataclass(frozen=True)
+class _ColumnScope:
+    """The temporary-table columns a SELECT can read, by table qualifier.
+
+    Only #tables declared with CREATE TABLE have known columns; any other
+    table (permanent, CTE, SELECT INTO) is unknown, so a column that may come
+    from it needs SQL Server metadata instead of a guess. ``outer`` is the
+    enclosing query of a correlated subquery.
+    """
+
+    temporary_tables: dict[str, tuple[ast.ColumnDefinition, ...]]
+    tables: dict[str, dict[str, ast.ColumnDefinition] | None]
+    outer: "_ColumnScope | None" = None
+
+    @classmethod
+    def of(cls, select: ast.SelectStatement, temporary_tables, outer=None) -> "_ColumnScope":
+        tables: dict[str, dict[str, ast.ColumnDefinition] | None] = {}
+        for table in (select.source, *(join.table for join in select.joins)):
+            if table is None:
+                continue
+            name = table.name.parts
+            columns = (
+                temporary_tables.get(name[0].lstrip("#").casefold())
+                if len(name) == 1 and name[0].startswith("#")
+                else None
+            )
+            tables[(table.alias or name[-1]).casefold()] = (
+                None
+                if columns is None
+                else {column.name.parts[-1].casefold(): column for column in columns}
+            )
+        return cls(temporary_tables, tables, outer)
+
+    def inner(self, select: ast.SelectStatement) -> "_ColumnScope":
+        return _ColumnScope.of(select, self.temporary_tables, self)
+
+    def single_table_columns(self) -> tuple[ast.ColumnDefinition, ...]:
+        (columns,) = self.tables.values()
+        return tuple(columns.values()) if columns else ()
+
+    def column(self, identifier: ast.Identifier) -> ast.ColumnDefinition | None:
+        name = identifier.parts[-1].casefold()
+        if len(identifier.parts) > 1:
+            qualifier = identifier.parts[-2].casefold()
+            if qualifier in self.tables:
+                columns = self.tables[qualifier]
+                return columns.get(name) if columns is not None else None
+            return self.outer.column(identifier) if self.outer else None
+        if any(columns is None for columns in self.tables.values()):
+            return None  # it may belong to a table whose columns are unknown
+        found = [columns[name] for columns in self.tables.values() if name in columns]
+        if len(found) == 1:
+            return found[0]
+        if not found and self.outer is not None:
+            return self.outer.column(identifier)
+        return None
+
+
 def _infer_result_expression_type(
     expression: ast.Expression,
-    columns: dict[str, ast.ColumnDefinition],
+    scope: "_ColumnScope",
     variables: dict[str, ast.DataType],
     source: str,
-    columns_of=None,
 ) -> str:
-    """Type of a result expression; ``columns_of(select)`` gives the columns a
-    scalar subquery reads, so it is typed from its own table."""
     if isinstance(expression, ast.Identifier):
-        column = columns.get(expression.parts[-1].casefold())
+        column = scope.column(expression)
         if column is None:
             raise TranspileError(
                 f"Metadados SQL Server necessários para inferir a coluna '{expression.parts[-1]}'",
@@ -1635,7 +1681,7 @@ def _infer_result_expression_type(
         if is_date_function(expression.name):
             return date_function_type(
                 expression,
-                lambda argument: _infer_result_expression_type(argument, columns, variables, source, columns_of),
+                lambda argument: _infer_result_expression_type(argument, scope, variables, source),
             )
         if name == "ROW_NUMBER":
             return "BIGINT"
@@ -1643,29 +1689,25 @@ def _infer_result_expression_type(
             return "INTEGER"
         if name in {"SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "COALESCE", "ISNULL"} and expression.arguments:
             return _infer_result_expression_type(
-                expression.arguments[0], columns, variables, source, columns_of
+                expression.arguments[0], scope, variables, source
             )
     if isinstance(expression, (ast.BetweenExpression, ast.IsNull, ast.InExpression)):
         return "SMALLINT"
     if isinstance(expression, ast.BinaryExpression):
         if expression.operator in {"=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR"}:
             return "SMALLINT"
-        return _infer_result_expression_type(expression.left, columns, variables, source, columns_of)
+        return _infer_result_expression_type(expression.left, scope, variables, source)
     if isinstance(expression, ast.UnaryExpression):
         return "SMALLINT" if expression.operator == "NOT" else _infer_result_expression_type(
-            expression.operand, columns, variables, source, columns_of
+            expression.operand, scope, variables, source
         )
-    if isinstance(expression, ast.Subquery) and columns_of is not None:
+    if isinstance(expression, ast.Subquery):
         return _infer_result_expression_type(
-            expression.select.items[0].expression,
-            columns_of(expression.select),
-            variables,
-            source,
-            columns_of,
+            expression.select.items[0].expression, scope.inner(expression.select), variables, source
         )
     if isinstance(expression, ast.CaseExpression) and expression.branches:
         return _infer_result_expression_type(
-            expression.branches[0][1], columns, variables, source, columns_of
+            expression.branches[0][1], scope, variables, source
         )
     raise TranspileError(
         f"Não é possível inferir o tipo da expressão de resultado {type(expression).__name__}",

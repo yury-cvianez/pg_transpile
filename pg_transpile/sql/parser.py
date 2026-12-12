@@ -13,6 +13,7 @@ _STRUCTURAL_KEYWORDS = {
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
 _DISTINCT_AGGREGATES = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
+_SELECT_ITEM_ENDS = frozenset({",", "FROM", "INTO", ";", ")", "END", ""})
 
 
 class Parser:
@@ -868,8 +869,13 @@ class Parser:
             alias = None
             if self._match("AS"):
                 alias = self._parse_identifier_part().text
-            elif self._current().kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER}:
-                # Alias without AS, as in the FROM clause: never a keyword.
+            elif self._current().kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER} or (
+                # A non-reserved keyword (Data, Year…) is an alias only where
+                # the item visibly ends right after it.
+                self._current().kind is TokenKind.KEYWORD
+                and self._current().text.upper() not in _STRUCTURAL_KEYWORDS
+                and self._peek(1).text.upper() in _SELECT_ITEM_ENDS
+            ):
                 alias = self._advance().text
             items.append(ast.SelectItem(expression, alias))
             if not self._match(","):
