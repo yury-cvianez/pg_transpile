@@ -271,11 +271,14 @@ class DependencyMigrationTests(unittest.TestCase):
         )
 
         self.assertEqual(exit_code, 1)
+        self.assertIn("✘ Orphan  falhou", output.getvalue())
         self.assertIn(
-            "Falha na View 'Orphan': Dependências pendentes no destino após nova tentativa: "
+            "  ✘ View Orphan\n"
+            "    Dependências pendentes no destino após nova tentativa: "
             '"app"."Missing" (tabela ou View)',
             output.getvalue(),
         )
+        self.assertIn("Total: 0 criadas · 0 já existiam · 1 falha", output.getvalue())
 
 
 if __name__ == "__main__":

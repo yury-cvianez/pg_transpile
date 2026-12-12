@@ -144,8 +144,8 @@ class FunctionMigrationTests(unittest.TestCase):
         )
 
         self.assertEqual(exit_code, 1)
-        self.assertIn("Falha na Function 'db_error'", output.getvalue())
-        self.assertIn('CREATE FUNCTION "app"."db_error"()', output.getvalue())
+        self.assertIn("✘ Function db_error\n    syntax error near", output.getvalue())
+        self.assertIn('    SQL convertido:\n      CREATE FUNCTION "app"."db_error"()', output.getvalue())
         self.assertIn("syntax error near", output.getvalue())
         self.assertEqual(len(target.created), 1)
         self.assertEqual(error_output.getvalue(), "")

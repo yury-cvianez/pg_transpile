@@ -2,18 +2,27 @@
 
 import argparse
 import sys
+import textwrap
 from collections.abc import Sequence
 from typing import TextIO
 
 from .adapters import DatabaseConnector
+from .console import Style
 from .errors import MigrationError
 from .migration_run import (
     MigrationRun,
     MigrationRunResult,
     MigrationStatus,
-    MigrationSelection,
+    ObjectKind,
+    ObjectMigrationResult,
 )
 from .selection import ConsoleSelector
+
+_SYMBOLS = {
+    MigrationStatus.CREATED: ("✔", "green"),
+    MigrationStatus.SKIPPED: ("↷", "yellow"),
+    MigrationStatus.FAILED: ("✘", "red"),
+}
 
 
 def main(
@@ -35,7 +44,11 @@ def main(
         help="Caminho do arquivo JSON de credenciais.",
     )
     args = parser.parse_args(argv)
+    style = Style.for_stream(output)
+    error_style = Style.for_stream(error_output)
 
+    print(f"{style.bold('pg_transpile')} {style.dim('· SQL Server → PostgreSQL')}", file=output)
+    print(style.dim("Conectando e validando origem e destino…"), file=output)
     run = MigrationRun(
         args.credentials,
         DatabaseConnector() if connector is None else connector,
@@ -44,61 +57,89 @@ def main(
     try:
         result = run.execute()
     except MigrationError as error:
-        print(f"Erro: {error}", file=error_output)
+        print(f"{error_style.red('✘ Erro:')} {error}", file=error_output)
         return 1
     except (EOFError, KeyboardInterrupt):
-        print("Seleção cancelada.", file=error_output)
+        print(error_style.yellow("\nSeleção cancelada."), file=error_output)
         return 130
 
-    _print_result(result, output)
-    return int(
-        any(
-            migration.status is MigrationStatus.FAILED
-            for migration in (
-                *result.function_migrations,
-                *result.view_migrations,
-                *result.procedure_migrations,
-            )
-        )
-    )
+    _print_result(result, output, style)
+    return int(any(item.status is MigrationStatus.FAILED for _, item in _migrations(result)))
 
 
-def _print_result(result: MigrationRunResult, output: TextIO) -> None:
-    _print_selection(result.selection, output)
-    for kind, singular, migrations in (
-        ("Functions", "Function", result.function_migrations),
-        ("Views", "View", result.view_migrations),
-        ("Procedures", "Procedure", result.procedure_migrations),
-    ):
-        if migrations:
-            print(f"\nMigração de {kind}:", file=output)
-            for migration in migrations:
-                if migration.status is MigrationStatus.CREATED:
-                    target_kind = migration.target_kind.value if migration.target_kind else singular
-                    qualifier = f" como {target_kind}" if target_kind != singular else ""
-                    print(f"  {migration.name}: criada{qualifier}.", file=output)
-                elif migration.status is MigrationStatus.SKIPPED:
-                    target_kind = migration.target_kind.value if migration.target_kind else singular
-                    qualifier = f" como {target_kind}" if target_kind != singular else ""
-                    print(
-                        f"  {migration.name}: já existe no destino{qualifier}; não foi substituída.",
-                        file=output,
-                    )
-                else:
-                    print(
-                        f"  Falha na {singular} '{migration.name}': {migration.error}",
-                        file=output,
-                    )
-                    if migration.sql is not None:
-                        print(f"  SQL convertido:\n{migration.sql}", file=output)
+def _migrations(result: MigrationRunResult) -> list[tuple[ObjectKind, ObjectMigrationResult]]:
+    return [
+        *((ObjectKind.FUNCTION, item) for item in result.function_migrations),
+        *((ObjectKind.VIEW, item) for item in result.view_migrations),
+        *((ObjectKind.PROCEDURE, item) for item in result.procedure_migrations),
+    ]
 
 
-def _print_selection(selection: MigrationSelection, output: TextIO) -> None:
-    print("\nSeleção concluída:", file=output)
+def _print_result(result: MigrationRunResult, output: TextIO, style: Style) -> None:
+    def line(text: str = "") -> None:
+        print(text, file=output)
+
+    selection = result.selection
+    line(f"\n{style.bold('Seleção')}")
     for label, names in (
         ("Functions", selection.functions),
         ("Views", selection.views),
         ("Procedures", selection.procedures),
     ):
-        rendered_names = ", ".join(names) if names else "nenhum"
-        print(f"  {label}: {rendered_names}", file=output)
+        line(f"  {label:<11} {', '.join(names) if names else style.dim('nenhuma')}")
+
+    migrations = _migrations(result)
+    if not migrations:
+        line(style.dim("\nNenhum objeto selecionado para migrar."))
+        return
+
+    width = max(len(item.name) for _, item in migrations)
+    line(f"\n{style.bold('Resultado')}")
+    for kind in ObjectKind:
+        items = [item for item_kind, item in migrations if item_kind is kind]
+        if not items:
+            continue
+        line(f"  {kind.value}s")
+        for item in items:
+            symbol, color = _SYMBOLS[item.status]
+            line(
+                f"    {getattr(style, color)(symbol)} {item.name:<{width}}  "
+                f"{_status_text(kind, item)}"
+            )
+
+    failures = [(kind, item) for kind, item in migrations if item.status is MigrationStatus.FAILED]
+    if failures:
+        line(f"\n{style.bold(style.red(f'Falhas ({len(failures)})'))}")
+        for kind, item in failures:
+            line(f"  {style.red('✘')} {kind.value} {style.bold(item.name)}")
+            line(textwrap.indent(item.error or "", "    "))
+            if item.sql is not None:
+                line(style.dim("    SQL convertido:"))
+                line(textwrap.indent(item.sql, "      "))
+
+    counts = {
+        status: sum(1 for _, item in migrations if item.status is status)
+        for status in MigrationStatus
+    }
+    created = counts[MigrationStatus.CREATED]
+    skipped = counts[MigrationStatus.SKIPPED]
+    failed = counts[MigrationStatus.FAILED]
+    totals = [
+        style.green(f"{created} criada{'s' if created != 1 else ''}"),
+        style.yellow(f"{skipped} já existia{'m' if skipped != 1 else ''}"),
+        (style.red if failed else style.dim)(f"{failed} falha{'s' if failed != 1 else ''}"),
+    ]
+    line(f"\n{style.bold('Total:')} {' · '.join(totals)}")
+
+
+def _status_text(kind: ObjectKind, item: ObjectMigrationResult) -> str:
+    qualifier = (
+        f" como {item.target_kind.value}"
+        if item.target_kind is not None and item.target_kind is not kind
+        else ""
+    )
+    if item.status is MigrationStatus.CREATED:
+        return f"criada{qualifier}"
+    if item.status is MigrationStatus.SKIPPED:
+        return f"já existe no destino{qualifier}; não foi substituída"
+    return "falhou"

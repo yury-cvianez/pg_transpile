@@ -212,7 +212,7 @@ class MigrationRunTests(unittest.TestCase):
             }
         )
         connector = FakeConnector(source, FakeTarget())
-        responses = iter(("todos", "2", ""))
+        responses = iter(("*", "2", ""))
         output = StringIO()
         selector = ConsoleSelector(lambda _prompt: next(responses), output)
 
@@ -223,6 +223,32 @@ class MigrationRunTests(unittest.TestCase):
         self.assertEqual(result.selection.procedures, ())
         self.assertLess(output.getvalue().index("Functions disponíveis"), output.getvalue().index("Views disponíveis"))
         self.assertLess(output.getvalue().index("Views disponíveis"), output.getvalue().index("Procedures disponíveis"))
+
+    def test_console_selection_accepts_ranges_and_reprompts_on_invalid_input(self):
+        names = ("a", "b", "c", "d", "e")
+        for response, expected in (
+            ("2-4", ("b", "c", "d")),
+            ("1, 3-4", ("a", "c", "d")),
+            ("*", names),
+        ):
+            with self.subTest(response=response):
+                responses = iter((response,))
+                output = StringIO()
+                selected = ConsoleSelector(lambda _prompt: next(responses), output).select(
+                    ObjectKind.VIEW, names
+                )
+                self.assertEqual(selected, expected)
+                self.assertIn(f"→ {len(expected)} selecionadas", output.getvalue())
+
+        for invalid in ("4-2", "1-9", "1,1-2", "x", "1-2-3", "todos"):
+            with self.subTest(invalid=invalid):
+                responses = iter((invalid, ""))
+                output = StringIO()
+                selected = ConsoleSelector(lambda _prompt: next(responses), output).select(
+                    ObjectKind.VIEW, names
+                )
+                self.assertEqual(selected, ())
+                self.assertIn("Seleção inválida.", output.getvalue())
 
     def test_connection_setup_failure_is_reported_before_object_selection(self):
         class FailingConnector:
@@ -269,10 +295,11 @@ class MigrationRunTests(unittest.TestCase):
         )
 
         self.assertEqual(exit_code, 0)
-        self.assertIn("Functions: calculate_total", output.getvalue())
-        self.assertIn("Views: nenhum", output.getvalue())
-        self.assertIn("Procedures: nenhum", output.getvalue())
-        self.assertIn("calculate_total: criada.", output.getvalue())
+        self.assertIn("  Functions   calculate_total", output.getvalue())
+        self.assertIn("  Views       nenhuma", output.getvalue())
+        self.assertIn("  Procedures  nenhuma", output.getvalue())
+        self.assertIn("✔ calculate_total  criada", output.getvalue())
+        self.assertIn("Total: 1 criada · 0 já existiam · 0 falhas", output.getvalue())
         self.assertEqual(error_output.getvalue(), "")
 
 
