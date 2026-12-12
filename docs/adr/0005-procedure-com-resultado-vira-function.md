@@ -15,4 +15,6 @@ A forma de Procedure com `OUT REFCURSOR` (ADR 0003) foi abandonada: o PostgreSQL
 - O cursor tem nome fixo (`'resultado'`). Duas chamadas na mesma transação sem fechar o primeiro cursor falham com "cursor already in use".
 - Tabelas temporárias dessas Functions usam `ON COMMIT DROP`, porque o cursor pode lê-las depois do fim da chamada.
 - Comandos de transação já são descartados na conversão (ADR 0002), então a Function não precisa de controle de transação.
+- Um destino que já tenha a Procedure criada pela regra antiga (ADR 0003), com os mesmos tipos de argumento, faz a criação da Function falhar com "already exists": a checagem de existência procura uma Function. Remova a Procedure antiga antes de migrar de novo.
+- Chamar a Function duas vezes na mesma transação, enquanto o primeiro cursor ainda lê uma tabela temporária, também falha: a tabela não pode ser removida enquanto está em uso. Quem chama precisa de uma transação explícita, porque em autocommit o cursor fecha antes do `FETCH`.
 - Um `EXEC` de outra Procedure vira `CALL`. Se a Procedure chamada virou Function, o `CALL` não a encontra: a dependência aparece como Procedure ausente no destino.

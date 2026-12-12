@@ -92,6 +92,14 @@ _FORMAT_SEPARATORS = set(" /-:.,")
 Render = Callable[[ast.Expression], str]
 
 
+def is_date_function(name: ast.Identifier) -> bool:
+    return len(name.parts) == 1 and name.parts[0].upper() in DATE_FUNCTIONS
+
+
+def _is_string(argument: ast.Expression) -> bool:
+    return isinstance(argument, ast.Literal) and argument.value.startswith("'")
+
+
 def render_date_function(
     call: ast.FunctionCall, render: Render, source: str
 ) -> str:
@@ -103,9 +111,17 @@ def render_date_function(
     arguments = call.arguments
     if len(arguments) not in _ARITY[name]:
         raise TranspileError(f"Quantidade de argumentos inválida em {name}", source, call.position)
+    operand = render  # amounts and date parts render as they are
+
+    def render(argument: ast.Expression) -> str:  # a date argument
+        # T-SQL reads a string date argument as DATETIME; in PostgreSQL an
+        # untyped literal would be ambiguous between the date/time overloads.
+        if _is_string(argument):
+            return f"CAST({argument.value} AS TIMESTAMP)"
+        return operand(argument)
     if name == "DATEADD":
         part = _part(name, arguments[0], _ADD_INTERVALS, source)
-        return f"({render(arguments[2])} + {render(arguments[1])} * INTERVAL '{_ADD_INTERVALS[part]}')"
+        return f"({render(arguments[2])} + {operand(arguments[1])} * INTERVAL '{_ADD_INTERVALS[part]}')"
     if name == "DATEDIFF":
         part = _part(name, arguments[0], {*_ADD_INTERVALS, *_DIFF_SECONDS}, source)
         return _datediff(part, render(arguments[1]), render(arguments[2]))
@@ -123,13 +139,13 @@ def render_date_function(
     if name in {"YEAR", "MONTH", "DAY"}:
         return _datepart(name, render(arguments[0]))
     if name == "DATEFROMPARTS":
-        return "make_date(" + ", ".join(render(argument) for argument in arguments) + ")"
+        return "make_date(" + ", ".join(operand(argument) for argument in arguments) + ")"
     if name == "EOMONTH":
         month_start = f"date_trunc('month', CAST({render(arguments[0])} AS TIMESTAMP))"
         if len(arguments) == 1:
             return f"CAST({month_start} + INTERVAL '1 month - 1 day' AS DATE)"
         return (
-            f"CAST({month_start} + ({render(arguments[1])} + 1) * INTERVAL '1 month'"
+            f"CAST({month_start} + ({operand(arguments[1])} + 1) * INTERVAL '1 month'"
             " - INTERVAL '1 day' AS DATE)"
         )
     if name == "GETUTCDATE":
@@ -141,7 +157,7 @@ def date_function_type(call: ast.FunctionCall, infer: Callable[[ast.Expression],
     """PostgreSQL type of a call whose name is in DATE_FUNCTIONS, as T-SQL types it."""
     name = call.name.parts[0].upper()
     if name == "DATEADD" and len(call.arguments) == 3:
-        return infer(call.arguments[2])
+        return "TIMESTAMP" if _is_string(call.arguments[2]) else infer(call.arguments[2])
     if name in {"DATENAME", "FORMAT"}:
         return "TEXT"
     if name in {"DATEFROMPARTS", "EOMONTH"}:

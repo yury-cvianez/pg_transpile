@@ -10,4 +10,6 @@ A conversão foi comparada com o SQL Server de origem e o PostgreSQL 17 de desti
 
 - Uma sessão de origem com outro `DATEFIRST` ou idioma teria resultados diferentes dos convertidos.
 - `DATEADD` sobre um `DATE` devolve `TIMESTAMP` no PostgreSQL, e não `DATE` como no SQL Server. O valor é o mesmo. Atribuições a variáveis e colunas de `RETURNS TABLE` convertem o tipo, mas uma coluna de cursor de resultado ou de tabela temporária fica `TIMESTAMP`.
+- Uma data em texto literal (`'2024-01-01'`) vira `CAST(… AS TIMESTAMP)`, porque o T-SQL a lê como `DATETIME` e, no PostgreSQL, um literal sem tipo é ambíguo entre as sobrecargas de data e hora.
+- `DATEADD` com quantidade fracionária: o T-SQL trunca o número, e `n * INTERVAL` não trunca.
 - Partes de data menores que segundo (`MILLISECOND`, `NANOSECOND`…) e `TZOFFSET` são rejeitadas.

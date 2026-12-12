@@ -4,7 +4,7 @@ import dataclasses
 import re
 
 from . import ast
-from .dates import DATE_FUNCTIONS, date_function_type, render_date_function
+from .dates import date_function_type, is_date_function, render_date_function
 from .errors import TranspileError
 
 
@@ -100,7 +100,7 @@ def is_builtin_function(name: ast.Identifier) -> bool:
     return len(name.parts) == 1 and (
         name.parts[0].upper() in _FUNCTION_NAMES
         or name.parts[0].upper() in _FUNCTION_REWRITES
-        or name.parts[0].upper() in DATE_FUNCTIONS
+        or is_date_function(name)
     )
 
 
@@ -1296,8 +1296,7 @@ def _expression(
         )
     if (
         isinstance(expression, ast.FunctionCall)
-        and len(expression.name.parts) == 1
-        and expression.name.parts[0].upper() in DATE_FUNCTIONS
+        and is_date_function(expression.name)
         and expression.window_order is None
     ):
         return render_date_function(
@@ -1604,7 +1603,7 @@ def _infer_result_expression_type(
         return "NUMERIC" if "." in expression.value else "INTEGER"
     if isinstance(expression, ast.FunctionCall):
         name = expression.name.parts[-1].upper()
-        if len(expression.name.parts) == 1 and name in DATE_FUNCTIONS:
+        if is_date_function(expression.name):
             return date_function_type(
                 expression,
                 lambda argument: _infer_result_expression_type(argument, columns, variables, source),

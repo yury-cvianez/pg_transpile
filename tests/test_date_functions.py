@@ -102,6 +102,27 @@ class DatePartTests(unittest.TestCase):
             expression("DATEPART(TZOFFSET, @e)")
 
 
+class DateLiteralTests(unittest.TestCase):
+    def test_string_literal_dates_are_typed_as_timestamp(self):
+        # An untyped literal is ambiguous in PostgreSQL; T-SQL reads it as DATETIME.
+        cases = {
+            "DATEADD(DAY, 1, '2024-01-01')": "(CAST('2024-01-01' AS TIMESTAMP) + 1 * INTERVAL '1 day')",
+            "YEAR('2024-01-01')": "CAST(EXTRACT(YEAR FROM CAST('2024-01-01' AS TIMESTAMP)) AS INTEGER)",
+            "DATENAME(MONTH, '2024-01-01')": "to_char(CAST('2024-01-01' AS TIMESTAMP), 'FMMonth')",
+            "FORMAT('2024-01-01', 'dd/MM/yyyy')": "to_char(CAST('2024-01-01' AS TIMESTAMP), 'DD/MM/YYYY')",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expression(source), expected)
+
+    def test_dateadd_of_literal_is_inferred_as_timestamp(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p AS BEGIN SELECT DATEADD(DAY, 1, '2024-01-01') AS d; END"
+        )
+
+        self.assertIn('RETURNS TABLE ("d" TIMESTAMP)', converted)
+
+
 class DateConstructionTests(unittest.TestCase):
     def test_datefromparts_eomonth_and_utc_now(self):
         self.assertEqual(expression("DATEFROMPARTS(YEAR(@d), 1, 1)"), 'make_date(CAST(EXTRACT(YEAR FROM "d") AS INTEGER), 1, 1)')
