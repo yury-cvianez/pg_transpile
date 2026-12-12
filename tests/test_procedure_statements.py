@@ -594,6 +594,9 @@ class TryCatchTests(unittest.TestCase):
             f"BEGIN TRY DELETE FROM dbo.T; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
             f"BEGIN TRY SELECT 1 AS a INTO #t; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
             f"BEGIN TRY SELECT 1 AS a; {tran} END TRY {rollback}": "Antes de BEGIN TRANSACTION",
+            # SQL Server has no transaction when the validation throws: a bare
+            # ROLLBACK fails with error 3903 and replaces the original error.
+            f"BEGIN TRY IF @n IS NULL THROW 51000, 'x', 1; {tran} END TRY {rollback}": "IF @@TRANCOUNT > 0 ROLLBACK",
             f"BEGIN TRY {tran} DROP TABLE dbo.U; END TRY {rollback}": "Após COMMIT, só SELECT",
             # Without THROW the routine goes on, and PostgreSQL would undo the drop.
             f"BEGIN TRY {tran} DROP TABLE #t; END TRY {rollback}": "Após COMMIT, só SELECT",

@@ -163,7 +163,7 @@ postgres_sql = transpile_sql(
 
 The parser converts:
 
-- **Functions:** scalar Functions with expressions, local variables, assignments, nested `IF` blocks, `WHILE` and `RETURN`.
+- **Functions:** scalar Functions with expressions, local variables, assignments, nested `IF` blocks, `WHILE` and `RETURN`. Inline table Functions (`RETURNS TABLE AS RETURN (…)`, with CTEs) become SQL table Functions whose column types are read from the SQL Server catalog (docs/adr/0010).
 - **Views:** named CTEs, `CASE`, null checks, `IN` lists, `DISTINCT`, aliases, `INNER JOIN`/`LEFT JOIN` and grouping.
 - **Procedures:**
   - Parameter defaults (`@p INT = 0`, constants only; see ADR 0004), `OUTPUT` parameters, local variables, `IF`/`WHILE` blocks and `RETURN;`.
@@ -175,7 +175,7 @@ The parser converts:
   - `CONCAT`, `LTRIM`/`RTRIM`, `ERROR_MESSAGE()` in `CATCH` and `IF XACT_STATE() <> 0 ROLLBACK`. `CONCAT` turns date, `FLOAT` and `MONEY` arguments into text in PostgreSQL's format (ISO dates), not in SQL Server's default style (`Jan  1 2024 10:00AM`); convert them with `CONVERT(…, style)` when the text matters.
   - `CAST`, `CONVERT`, `OBJECT_ID('tempdb..#t')` and `DROP TABLE IF EXISTS #t` (temporary tables only: on a permanent table it would make the table a required Dependência, exactly when it may be missing).
   - `@@TRANCOUNT` outside `TRY`/`CATCH`, which is always 0 because the converted routine runs in the caller's transaction (docs/adr/0008).
-  - `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `DISTINCT`, and scalar subqueries (one column, possibly correlated) in expressions.
+  - `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `DISTINCT`, scalar subqueries (one column, possibly correlated) in expressions and `[NOT] EXISTS (subquery)`.
   - Table hint `WITH (UPDLOCK[, HOLDLOCK][, ROWLOCK])` on a statement-level `SELECT`, which becomes a `FOR UPDATE` row lock taken just before it; `HOLDLOCK`'s key-range protection is lost (docs/adr/0009).
   - Window functions with `PARTITION BY` and/or `ORDER BY` (no `ROWS`/`RANGE` frame), and column aliases without `AS`.
   - `VARCHAR(MAX)`/`NVARCHAR(MAX)` become `TEXT`; `BINARY`/`VARBINARY` of any length become `BYTEA`.

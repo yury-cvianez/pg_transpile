@@ -31,7 +31,7 @@ class MemorySource:
     def get_procedure_definition(self, name):
         return self.definitions[ObjectKind.PROCEDURE][name]
 
-    def get_procedure_result_columns(self, _name):
+    def get_result_columns(self, _kind, _name):
         return None
 
 

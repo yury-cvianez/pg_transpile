@@ -99,16 +99,41 @@ class SqlServerCatalog:
     def get_procedure_definition(self, name: str) -> str | None:
         return self._get_definition(name, ObjectKind.PROCEDURE, self._PROCEDURE_TYPES)
 
-    def get_procedure_result_columns(self, name: str) -> tuple[tuple[str, str], ...] | None:
-        query = (
-            "SELECT column_ordinal, name, system_type_name, error_type, error_number "
-            "FROM sys.dm_exec_describe_first_result_set_for_object("
-            "OBJECT_ID(QUOTENAME(?) + N'.' + QUOTENAME(?)), 0) "
-            "ORDER BY column_ordinal"
-        )
+    _RESULT_SET_SELECT = "SELECT column_ordinal, name, system_type_name, error_type, error_number "
+    _PROCEDURE_RESULT_QUERY = (
+        _RESULT_SET_SELECT
+        + "FROM sys.dm_exec_describe_first_result_set_for_object("
+        "OBJECT_ID(QUOTENAME(?) + N'.' + QUOTENAME(?)), 0) "
+        "ORDER BY column_ordinal"
+    )
+    # A table Function is described by compiling (never running) a call with
+    # NULL for each parameter: SELECT * FROM schema.name(NULL, ...).
+    _FUNCTION_RESULT_QUERY = (
+        _RESULT_SET_SELECT
+        + "FROM sys.dm_exec_describe_first_result_set("
+        "N'SELECT * FROM ' + QUOTENAME(?) + N'.' + QUOTENAME(?) + N'(' + ISNULL(("
+        "SELECT STRING_AGG(CAST(N'NULL' AS nvarchar(max)), N', ') FROM sys.parameters "
+        "WHERE object_id = OBJECT_ID(QUOTENAME(?) + N'.' + QUOTENAME(?)) AND parameter_id > 0"
+        "), N'') + N')', NULL, 0) "
+        "ORDER BY column_ordinal"
+    )
+
+    def get_result_columns(
+        self, kind: ObjectKind, name: str
+    ) -> tuple[tuple[str, str], ...] | None:
+        """Name and SQL Server type of each result column of a table Function
+        or a Procedure's first result set; None when the catalog cannot say."""
+        if kind is ObjectKind.FUNCTION:
+            query = self._FUNCTION_RESULT_QUERY
+            parameters = (self._schema, name, self._schema, name)
+        elif kind is ObjectKind.PROCEDURE:
+            query = self._PROCEDURE_RESULT_QUERY
+            parameters = (self._schema, name)
+        else:
+            raise ValueError(f"Tipo de objeto sem colunas de resultado: {kind!r}")
         cursor = self._connection.cursor()
         try:
-            cursor.execute(query, (self._schema, name))
+            cursor.execute(query, parameters)
             rows = cursor.fetchall()
             if not rows or any(row[3] is not None or row[4] is not None for row in rows):
                 return None

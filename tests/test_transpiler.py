@@ -274,6 +274,78 @@ END"""
         )
         self.assertNotIn("REFCURSOR", converted)
 
+    def test_converts_inline_table_function_with_cte_to_sql_table_function(self):
+        source = """CREATE FUNCTION dbo.Ativos(@minimo INT = 0)
+RETURNS TABLE
+AS
+RETURN
+(
+    WITH c AS (SELECT id, valor FROM dbo.T)
+    SELECT id, valor FROM c WHERE valor >= @minimo
+);"""
+
+        converted = transpile_sql(
+            source, result_columns=(("id", "int"), ("valor", "decimal(18,2)"))
+        )
+
+        self.assertIn('CREATE FUNCTION "dbo"."Ativos"("minimo" INTEGER DEFAULT 0)\n', converted)
+        self.assertIn('RETURNS TABLE ("id" INTEGER, "valor" NUMERIC(18, 2))\nLANGUAGE SQL\n', converted)
+        self.assertIn(
+            'WITH "c" AS (\nSELECT "id", "valor"\nFROM "dbo"."T"\n)\n'
+            'SELECT CAST("id" AS INTEGER) AS "id", CAST("valor" AS NUMERIC(18, 2)) AS "valor"\n'
+            'FROM "c"\nWHERE "valor" >= "Ativos"."minimo"\n$function$;',
+            converted,
+        )
+
+    def test_inline_table_function_renames_parameter_named_like_a_result_column(self):
+        source = (
+            "CREATE FUNCTION dbo.PorStatus(@Status VARCHAR(10)) RETURNS TABLE AS "
+            "RETURN SELECT Status FROM dbo.T WHERE Status = @Status"
+        )
+
+        converted = transpile_sql(source, result_columns=(("Status", "varchar(10)"),))
+
+        self.assertIn('CREATE FUNCTION "dbo"."PorStatus"("__source_Status" VARCHAR(10))', converted)
+        self.assertIn('WHERE "Status" = "PorStatus"."__source_Status"', converted)
+
+    def test_inline_table_function_needs_sql_server_result_metadata(self):
+        source = "CREATE FUNCTION dbo.F() RETURNS TABLE AS RETURN (SELECT 1 AS a)"
+
+        self.assertTrue(read_source_object(source).needs_result_columns)
+        with self.assertRaisesRegex(TranspileError, "Metadados SQL Server"):
+            transpile_sql(source)
+        with self.assertRaisesRegex(TranspileError, "quantidade de colunas"):
+            transpile_sql(source, result_columns=(("a", "int"), ("b", "int")))
+
+    def test_rejects_table_function_name_reused_by_table_alias_or_cte(self):
+        # "F"."a" would read the table's column a instead of the parameter.
+        cases = (
+            "SELECT F.b FROM dbo.T AS F WHERE F.b = @a",
+            "WITH F AS (SELECT b FROM dbo.T) SELECT b FROM F WHERE b = @a",
+            "SELECT b FROM dbo.F WHERE b = @a",
+        )
+        for query in cases:
+            with self.subTest(query=query), self.assertRaisesRegex(
+                TranspileError, "nome da Function"
+            ):
+                transpile_sql(
+                    f"CREATE FUNCTION dbo.F(@a INT) RETURNS TABLE AS RETURN ({query})",
+                    result_columns=(("b", "int"),),
+                )
+
+    def test_rejects_exists_as_select_item(self):
+        with self.assertRaisesRegex(TranspileError, "EXISTS só é suportado como condição"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT EXISTS (SELECT 1 FROM dbo.T) AS x")
+
+    def test_rejects_multi_statement_table_function(self):
+        source = (
+            "CREATE FUNCTION dbo.F() RETURNS @t TABLE (a INT) AS "
+            "BEGIN INSERT INTO @t VALUES (1); RETURN; END"
+        )
+
+        with self.assertRaisesRegex(TranspileError, "Function de tabela com várias instruções"):
+            transpile_sql(source)
+
     def test_converts_cte_in_procedure_result_query(self):
         source = (
             "CREATE PROCEDURE dbo.ReadItems AS BEGIN "
@@ -282,7 +354,7 @@ END"""
         )
 
         converted = transpile_sql(
-            source, procedure_result_columns=(("id", "int"),)
+            source, result_columns=(("id", "int"),)
         )
 
         self.assertIn('RETURNS TABLE ("id" INTEGER)', converted)
@@ -352,7 +424,7 @@ END"""
     def test_result_metadata_datetime2_becomes_timestamp(self):
         converted = transpile_sql(
             "CREATE PROCEDURE dbo.p AS BEGIN SELECT SYSDATETIME() AS agora; END",
-            procedure_result_columns=(("agora", "datetime2(7)"),),
+            result_columns=(("agora", "datetime2(7)"),),
         )
 
         self.assertIn('RETURNS TABLE ("agora" TIMESTAMP)', converted)
@@ -469,6 +541,32 @@ END"""
         )
 
         self.assertIn('coalesce((SELECT max("c"."a")\nFROM "c"), 0) AS "m"', converted)
+
+    def test_correlated_exists_and_not_exists(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT C.Id FROM dbo.Clientes C "
+            "WHERE EXISTS (SELECT 1 FROM dbo.Pedidos P WHERE P.ClienteID = C.Id) "
+            "AND NOT EXISTS (SELECT * FROM dbo.Bloqueios B WHERE B.ClienteID = C.Id)"
+        )
+
+        self.assertIn(
+            'WHERE EXISTS (SELECT 1\nFROM "dbo"."Pedidos" AS "P"\nWHERE "P"."ClienteID" = "C"."Id") '
+            'AND NOT EXISTS (SELECT *\nFROM "dbo"."Bloqueios" AS "B"\nWHERE "B"."ClienteID" = "C"."Id")',
+            converted,
+        )
+        self.assertEqual(
+            {dependency.name for dependency in read_source_object(
+                "CREATE VIEW dbo.v AS SELECT 1 AS a WHERE EXISTS (SELECT 1 FROM dbo.Pedidos)"
+            ).dependencies},
+            {"Pedidos"},
+        )
+
+    def test_rejects_exists_with_unknown_alias(self):
+        with self.assertRaisesRegex(TranspileError, "Alias de tabela não declarado: X"):
+            transpile_sql(
+                "CREATE VIEW dbo.v AS SELECT C.Id FROM dbo.Clientes C "
+                "WHERE EXISTS (SELECT 1 FROM dbo.Pedidos P WHERE P.ClienteID = X.Id)"
+            )
 
     def test_result_column_from_subquery_infers_from_its_own_temp_table(self):
         converted = transpile_sql(

@@ -23,6 +23,7 @@ class ObjectKind(Enum):
 
 _SOURCE_KINDS = {
     ast.FunctionDefinition: ObjectKind.FUNCTION,
+    ast.TableFunctionDefinition: ObjectKind.FUNCTION,
     ast.ViewDefinition: ObjectKind.VIEW,
     ast.ProcedureDefinition: ObjectKind.PROCEDURE,
 }
@@ -51,8 +52,12 @@ class SourceObject:
 
     @property
     def needs_result_columns(self) -> bool:
-        """True when a Procedure becomes a table Function whose result columns
-        the SQL Server catalog can describe more precisely than inference."""
+        """True when the Objeto de destino is a table Function whose result
+        columns the SQL Server catalog describes: an inline table Function
+        (required) or a Procedure with one result set (more precise than
+        inference)."""
+        if isinstance(self._definition, ast.TableFunctionDefinition):
+            return True
         return isinstance(self._definition, ast.ProcedureDefinition) and procedure_returns_table(
             self._definition
         )
@@ -78,7 +83,7 @@ class SourceObject:
             self._source,
             source_schema=source_schema,
             target_schema=target_schema,
-            procedure_result_columns=result_columns,
+            result_columns=result_columns,
         )
 
 
@@ -109,7 +114,7 @@ def transpile_sql(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
-    procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
+    result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     """Convert one supported T-SQL object definition to PostgreSQL SQL."""
     return convert(
@@ -117,7 +122,7 @@ def transpile_sql(
         source,
         source_schema=source_schema,
         target_schema=target_schema,
-        procedure_result_columns=procedure_result_columns,
+        result_columns=result_columns,
     )
 
 

@@ -76,7 +76,7 @@ class Parser:
                     node.name.position,
                 )
 
-    def _parse_function(self) -> ast.FunctionDefinition:
+    def _parse_function(self) -> ast.FunctionDefinition | ast.TableFunctionDefinition:
         name = self._parse_identifier()
         parameters = self._parse_parameters(required=True)
         self._validate_parameters(parameters)
@@ -84,6 +84,18 @@ class Parser:
             if parameter.output:
                 self._fail_at("Parâmetro OUTPUT em Function não é suportado", parameter.position)
         self._expect("RETURNS")
+        if self._current().kind is TokenKind.PARAMETER:
+            self._fail("Function de tabela com várias instruções (RETURNS @tabela TABLE) não é suportada")
+        if self._match("TABLE"):
+            self._expect("AS")
+            self._expect("RETURN")
+            parenthesized = self._match("(")
+            query = self._parse_select()
+            if parenthesized:
+                self._expect(")")
+            self._validate_query_qualifiers(query)
+            self._validate_function_name_not_reused(name, query)
+            return ast.TableFunctionDefinition(name, parameters, query)
         return_type = self._parse_data_type()
         self._expect("AS")
         self._expect("BEGIN")
@@ -97,6 +109,28 @@ class Parser:
             name, parameters, return_type, declarations, tuple(statements)
         )
 
+    def _validate_function_name_not_reused(
+        self, name: ast.Identifier, query: ast.SelectStatement
+    ) -> None:
+        """Parameters are qualified by the Function name ("F"."p"); a table,
+        alias or CTE with that name would turn the reference into a column."""
+        function_name = name.parts[-1].casefold()
+        for node in ast.walk(query):
+            if isinstance(node, ast.TableReference):
+                reused = (node.alias or node.name.parts[-1]).casefold() == function_name
+                position = node.name.position
+            elif isinstance(node, ast.CommonTableExpression):
+                reused = node.name.parts[-1].casefold() == function_name
+                position = node.name.position
+            else:
+                continue
+            if reused:
+                self._fail_at(
+                    "Tabela, alias ou CTE com o nome da Function não é suportado em "
+                    "Function de tabela",
+                    position,
+                )
+
     def _parse_block(self) -> list[ast.Statement]:
         """Parse statements up to END, each knowing the statement before it."""
         statements: list[ast.Statement] = []
@@ -109,6 +143,7 @@ class Parser:
 
     def _parse_statement(self, preceding: ast.Statement | None = None) -> ast.Statement:
         keyword = self._current().text.upper()
+        guarded = False  # ROLLBACK under IF @@TRANCOUNT > 0 or IF XACT_STATE() <> 0
         if keyword in {"INSERT", "UPDATE", "DELETE"} and not self._inside_procedure:
             self._fail("DML em Function não é suportado")
         if keyword == "BEGIN" and self._peek(1).text.upper() == "TRY":
@@ -134,6 +169,7 @@ class Parser:
             for _ in range(4):
                 self._advance()
             keyword = "ROLLBACK"
+            guarded = True
         if (
             # IF XACT_STATE() <> 0 ROLLBACK: same guard as IF @@TRANCOUNT > 0.
             keyword == "IF"
@@ -145,11 +181,12 @@ class Parser:
             for _ in range(6):
                 self._advance()
             keyword = "ROLLBACK"
+            guarded = True
         if self._match("ROLLBACK"):
             token = self._previous()
             self._match("TRAN") or self._match("TRANSACTION")
             self._match(";")
-            return ast.RollbackTransaction(token.start)
+            return ast.RollbackTransaction(token.start, guarded)
         if self._match("DECLARE"):
             if self._current().kind is not TokenKind.PARAMETER and self._peek(1).text.upper() == "CURSOR":
                 return self._parse_declare_cursor()
@@ -433,6 +470,14 @@ class Parser:
             ):
                 self._fail_at(
                     "BEGIN CATCH de transação deve começar com ROLLBACK", start.start
+                )
+            if prefix and not catch_statements[0].guarded:
+                # An error before BEGIN TRANSACTION reaches the CATCH with no
+                # transaction: a bare ROLLBACK fails (3903) and hides it.
+                self._fail_at(
+                    "Validação antes de BEGIN TRANSACTION exige IF @@TRANCOUNT > 0 ROLLBACK "
+                    "no BEGIN CATCH",
+                    start.start,
                 )
             catch_statements = catch_statements[1:]
         for statement in ast.all_statements((*try_statements, *catch_statements)):
@@ -929,7 +974,10 @@ class Parser:
                 target = self._advance()
                 self._expect("=")
                 assignment_targets.append(ast.ParameterReference(target.text, target.start))
+            item_start = self._current()
             expression = self._parse_expression()
+            if isinstance(expression, ast.Subquery) and expression.exists:
+                self._fail("EXISTS só é suportado como condição", item_start)
             alias = None
             if self._match("AS"):
                 alias = self._parse_identifier_part().text
@@ -1135,6 +1183,18 @@ class Parser:
         if upper == "NULL":
             self._advance()
             return ast.Literal(upper)
+        if upper == "EXISTS" and self._peek(1).text == "(" and self._peek(2).text.upper() == "SELECT":
+            self._advance()
+            self._advance()
+            subquery_start = self._current()
+            # @@ROWCOUNT reads the statement before; a subquery is not one.
+            effects_source, self._effects_source = self._effects_source, None
+            try:
+                select = self._parse_select()
+            finally:
+                self._effects_source = effects_source
+            self._expect(")")
+            return ast.Subquery(select, subquery_start.start, exists=True)
         if self._match("("):
             if self._current().text.upper() == "SELECT":
                 subquery_start = self._current()

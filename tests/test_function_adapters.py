@@ -114,18 +114,33 @@ class CatalogAdapterTests(unittest.TestCase):
         self.assertEqual(cursor.parameters, ("dbo", "Refresh", "P", "PC", "X"))
         self.assertTrue(cursor.closed)
 
-    def test_sql_server_reads_procedure_result_columns_when_metadata_is_available(self):
+    def test_sql_server_reads_result_columns_when_metadata_is_available(self):
         cursor = FakeCursor(rows=[(1, "value", "int", None, None)])
         source = SqlServerCatalog(
             FakeConnection(cursor),
             SourceCredentials("server", "database", "dbo", "reader", "secret"),
         )
 
-        columns = source.get_procedure_result_columns("ReadValue")
+        columns = source.get_result_columns(ObjectKind.PROCEDURE, "ReadValue")
 
         self.assertEqual(columns, (("value", "int"),))
         self.assertIn("sys.dm_exec_describe_first_result_set_for_object", cursor.query)
         self.assertEqual(cursor.parameters, ("dbo", "ReadValue"))
+        self.assertTrue(cursor.closed)
+
+    def test_sql_server_describes_table_function_columns_by_a_call_with_null_arguments(self):
+        cursor = FakeCursor(rows=[(1, "total", "decimal(18,2)", None, None)])
+        source = SqlServerCatalog(
+            FakeConnection(cursor),
+            SourceCredentials("server", "database", "dbo", "reader", "secret"),
+        )
+
+        columns = source.get_result_columns(ObjectKind.FUNCTION, "Totais")
+
+        self.assertEqual(columns, (("total", "decimal(18,2)"),))
+        self.assertIn("sys.dm_exec_describe_first_result_set(", cursor.query)
+        self.assertIn("sys.parameters", cursor.query)
+        self.assertEqual(cursor.parameters, ("dbo", "Totais", "dbo", "Totais"))
         self.assertTrue(cursor.closed)
 
     def test_sql_server_reports_a_locked_catalog_when_listing_objects(self):
@@ -144,7 +159,7 @@ class CatalogAdapterTests(unittest.TestCase):
 
     def test_sql_server_does_not_mistake_a_locked_catalog_for_missing_result_columns(self):
         with self.assertRaisesRegex(MigrationError, "bloqueado por uma transação aberta"):
-            _locked_source().get_procedure_result_columns("ReadValue")
+            _locked_source().get_result_columns(ObjectKind.PROCEDURE, "ReadValue")
 
     def test_postgres_checks_function_in_configured_schema(self):
         cursor = FakeCursor(row=(True,))

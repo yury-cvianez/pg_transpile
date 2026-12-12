@@ -121,7 +121,7 @@ def convert(
     *,
     source_schema: str | None = None,
     target_schema: str | None = None,
-    procedure_result_columns: tuple[tuple[str, str], ...] | None = None,
+    result_columns: tuple[tuple[str, str], ...] | None = None,
 ) -> str:
     if isinstance(definition, ast.FunctionDefinition):
         parameters = _parameters(definition.parameters, source)
@@ -172,6 +172,10 @@ def convert(
             f"{body}\n"
             f"{delimiter};"
         )
+    if isinstance(definition, ast.TableFunctionDefinition):
+        return _table_function(
+            definition, source, source_schema, target_schema, result_columns
+        )
     if isinstance(definition, ast.ViewDefinition):
         return (
             f"CREATE VIEW {_identifier(definition.name, source_schema, target_schema, source=source, qualify=True)} AS\n"
@@ -184,7 +188,7 @@ def convert(
                 source,
                 source_schema,
                 target_schema,
-                procedure_result_columns,
+                result_columns,
             )
         cursor_names = _result_cursor_names(
             definition, _procedure_query_count(definition.statements)
@@ -242,6 +246,76 @@ def convert(
     raise TypeError(f"Unsupported AST node: {type(definition).__name__}")
 
 
+def _metadata_result_columns(
+    result_metadata: tuple[tuple[str, str], ...],
+    queries: tuple[ast.SelectStatement, ...] | list[ast.SelectStatement],
+    source: str,
+) -> tuple[tuple[str, str], ...]:
+    """PostgreSQL result columns from the SQL Server catalog's description."""
+    if not result_metadata or any(not type_name for _, type_name in result_metadata):
+        raise TranspileError("Metadados incompletos para o resultado", source, 0)
+    columns = tuple(
+        (name or f"column_{index}", postgres_data_type_from_sqlserver(type_name, source))
+        for index, (name, type_name) in enumerate(result_metadata, start=1)
+    )
+    if any(
+        len(query.items) != len(columns)
+        and not (len(query.items) == 1 and isinstance(query.items[0].expression, ast.Wildcard))
+        for query in queries
+    ):
+        raise TranspileError(
+            "A quantidade de colunas do SELECT diverge dos metadados SQL Server",
+            source,
+            0,
+        )
+    return columns
+
+
+def _table_function(
+    definition: ast.TableFunctionDefinition,
+    source: str,
+    source_schema: str | None,
+    target_schema: str | None,
+    result_metadata: tuple[tuple[str, str], ...] | None,
+) -> str:
+    """An inline table Function becomes a SQL table Function.
+
+    Its result types come from the SQL Server catalog: inference from the
+    query alone would guess wrong for CASE, windows and aggregates.
+    """
+    if result_metadata is None:
+        raise TranspileError(
+            "Metadados SQL Server necessários para as colunas da Function de tabela", source, 0
+        )
+    columns = _metadata_result_columns(result_metadata, (definition.query,), source)
+    column_names = tuple(name.casefold() for name, _ in columns)
+    if len(column_names) != len(set(column_names)):
+        raise TranspileError("Colunas de resultado duplicadas não são suportadas", source, 0)
+    # A parameter named like a result column would be the same OUT/IN name.
+    parameter_renames = _result_function_parameter_renames(definition.parameters, columns)
+    name = definition.name.parts[-1]
+    body = _select(
+        definition.query,
+        source,
+        source_schema,
+        target_schema,
+        variable_names=_variable_names(definition.parameters, ()),
+        # Qualified, so a source column never shadows a parameter.
+        variable_qualifier=name,
+        variable_renames=parameter_renames,
+        result_columns=columns,
+    )
+    return_columns = ", ".join(f"{_quote(column)} {type_name}" for column, type_name in columns)
+    delimiter = _dollar_delimiter("function", body)
+    return (
+        f"CREATE FUNCTION {_identifier(definition.name, source_schema, target_schema, source=source, qualify=True)}"
+        f"({_parameters(definition.parameters, source, parameter_renames)})\n"
+        f"RETURNS TABLE ({return_columns})\n"
+        "LANGUAGE SQL\n"
+        f"AS {delimiter}\n{body}\n{delimiter};"
+    )
+
+
 def _procedure_as_function(
     definition: ast.ProcedureDefinition,
     source: str,
@@ -252,22 +326,7 @@ def _procedure_as_function(
     queries = _procedure_result_queries(definition.statements)
 
     if result_metadata is not None:
-        if not result_metadata or any(not type_name for _, type_name in result_metadata):
-            raise TranspileError("Metadados incompletos para o resultado da Procedure", source, 0)
-        columns = tuple(
-            (name or f"column_{index}", postgres_data_type_from_sqlserver(type_name, source))
-            for index, (name, type_name) in enumerate(result_metadata, start=1)
-        )
-        if any(
-            len(query.items) != len(columns)
-            and not (len(query.items) == 1 and isinstance(query.items[0].expression, ast.Wildcard))
-            for query in queries
-        ):
-            raise TranspileError(
-                "A quantidade de colunas do SELECT diverge dos metadados SQL Server",
-                source,
-                0,
-            )
+        columns = _metadata_result_columns(result_metadata, queries, source)
     else:
         columns = _infer_procedure_result_columns(definition, queries[0], source)
         for query in queries[1:]:
@@ -282,7 +341,9 @@ def _procedure_as_function(
     if len(column_names) != len(set(column_names)):
         raise TranspileError("Colunas de resultado duplicadas não são suportadas", source, 0)
 
-    parameter_renames = _result_function_parameter_renames(definition, columns)
+    parameter_renames = _result_function_parameter_renames(
+        (*definition.parameters, *definition.declarations), columns
+    )
     parameters = _parameters(definition.parameters, source, parameter_renames)
     return_columns = ", ".join(
         f"{_quote(name)} {type_name}" for name, type_name in columns
@@ -1215,7 +1276,7 @@ def _expression(
     if isinstance(expression, ast.Literal):
         return expression.value
     if isinstance(expression, ast.Subquery):
-        return "(" + _select(
+        return ("EXISTS (" if expression.exists else "(") + _select(
             expression.select,
             source,
             source_schema,
@@ -1522,15 +1583,13 @@ def _procedure_query_count(statements: tuple[ast.Statement, ...]) -> int:
 
 
 def _result_function_parameter_renames(
-    definition: ast.ProcedureDefinition,
+    variables: tuple[ast.Parameter | ast.LocalVariable, ...],
     columns: tuple[tuple[str, str], ...],
 ) -> dict[str, str]:
     output_names = {name.casefold() for name, _ in columns}
-    used_names = {
-        item.name.casefold() for item in (*definition.parameters, *definition.declarations)
-    } | output_names
+    used_names = {item.name.casefold() for item in variables} | output_names
     renames = {}
-    for variable in (*definition.parameters, *definition.declarations):
+    for variable in variables:
         if variable.name.casefold() not in output_names:
             continue
         candidate = f"__source_{variable.name}"

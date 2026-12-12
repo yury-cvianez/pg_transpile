@@ -55,8 +55,8 @@ class SourceCatalog(Protocol):
 
     def get_procedure_definition(self, name: str) -> str | None: ...
 
-    def get_procedure_result_columns(
-        self, name: str
+    def get_result_columns(
+        self, kind: ObjectKind, name: str
     ) -> tuple[tuple[str, str], ...] | None: ...
 
 
@@ -252,9 +252,9 @@ def _convert_object(
             )
         result_columns = None
         if source_object.needs_result_columns:
-            describe_result = getattr(source, "get_procedure_result_columns", None)
+            describe_result = getattr(source, "get_result_columns", None)
             if describe_result is not None:
-                result_columns = describe_result(name)
+                result_columns = describe_result(kind, name)
         sql = source_object.to_target_sql(
             source_database=credentials.source.database,
             source_schema=credentials.source.schema,

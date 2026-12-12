@@ -76,7 +76,7 @@ class ResultMemorySource(MemorySource):
             return ("result_proc", "no_result_proc")
         return super().list_objects(kind)
 
-    def get_procedure_result_columns(self, name):
+    def get_result_columns(self, _kind, name):
         return (("value", "int"),) if name == "result_proc" else None
 
 
@@ -253,7 +253,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
             "SELECT @value AS value; END"
         )
         described = []
-        source.get_procedure_result_columns = described.append
+        source.get_result_columns = lambda kind, name: described.append((kind, name))
         target = MemoryTarget()
         checked = []
         target.function_exists = lambda name, types: checked.append((name, types))

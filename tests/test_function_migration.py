@@ -124,6 +124,27 @@ class FunctionMigrationTests(unittest.TestCase):
         self.assertIn('CREATE FUNCTION "app"."db_error"()', result.function_migrations[1].sql)
         self.assertIn("syntax error near", result.function_migrations[1].error)
 
+    def test_migrates_inline_table_function_with_catalog_result_columns(self):
+        source = MemorySource(
+            {"good": "CREATE FUNCTION dbo.Good() RETURNS TABLE AS RETURN (SELECT 1 AS a)"}
+        )
+        described = []
+
+        def get_result_columns(kind, name):
+            described.append((kind, name))
+            return (("a", "int"),)
+
+        source.get_result_columns = get_result_columns
+        target = MemoryTarget()
+        result = MigrationRun(
+            self.credentials_path, MemoryConnector(source, target), SelectFunctions()
+        ).execute()
+
+        statuses = {outcome.name: outcome.status for outcome in result.function_migrations}
+        self.assertEqual(statuses["good"], FunctionMigrationStatus.CREATED)
+        self.assertEqual(described, [(ObjectKind.FUNCTION, "good")])
+        self.assertIn('RETURNS TABLE ("a" INTEGER)', target.created[0])
+
     def test_cli_reports_function_failure_sql_and_nonzero_status(self):
         source = MemorySource(
             {

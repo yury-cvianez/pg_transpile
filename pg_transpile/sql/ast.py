@@ -159,12 +159,17 @@ class Wildcard:
 
 @dataclass(frozen=True)
 class Subquery:
-    """A scalar subquery: one column, at most one row; it may be correlated."""
+    """A subquery in an expression; it may be correlated.
+
+    Scalar (one column, at most one row) unless ``exists``: then it is the
+    predicate EXISTS (subquery), whose columns are never read.
+    """
 
     select: SelectStatement
     position: int = 0
     # CTEs of the enclosing query, bound when it is rendered.
     outer_ctes: frozenset[str] = frozenset()
+    exists: bool = False
 
 
 Expression = (
@@ -324,6 +329,7 @@ class CommitTransaction:
 @dataclass(frozen=True)
 class RollbackTransaction:
     position: int = 0
+    guarded: bool = False  # under IF @@TRANCOUNT > 0 or IF XACT_STATE() <> 0
 
 
 @dataclass(frozen=True)
@@ -468,6 +474,15 @@ def all_statements(statements: tuple[Statement, ...]):
 
 
 @dataclass(frozen=True)
+class TableFunctionDefinition:
+    """An inline table-valued Function: RETURNS TABLE AS RETURN <query>."""
+
+    name: Identifier
+    parameters: tuple[Parameter, ...]
+    query: SelectStatement
+
+
+@dataclass(frozen=True)
 class ViewDefinition:
     name: Identifier
     query: SelectStatement
@@ -481,7 +496,9 @@ class ProcedureDefinition:
     statements: tuple[Statement, ...] = ()
 
 
-Definition = None | FunctionDefinition | ViewDefinition | ProcedureDefinition
+Definition = (
+    None | FunctionDefinition | TableFunctionDefinition | ViewDefinition | ProcedureDefinition
+)
 
 
 def child_expressions(expression: Expression) -> tuple[Expression, ...]:
