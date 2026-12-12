@@ -30,6 +30,7 @@ class Parser:
         self._fetch_seen = False
         self._catch_depth = 0
         self._try_depth = 0
+        self._variable_types: dict[str, ast.DataType] = {}  # declared so far
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -375,10 +376,14 @@ class Parser:
                     "BEGIN TRY com transação exige um COMMIT no nível do próprio TRY",
                     try_statements[0].position,
                 )
-            # Work committed in SQL Server must not be undone by a later error.
-            if any(not isinstance(statement, (ast.Query, ast.NoOp)) for statement in body[commits[0] + 1 :]):
+            # Work committed in SQL Server must not be undone by a later error:
+            # after COMMIT only statements that change no data (ADR 0002).
+            if any(
+                not isinstance(statement, (ast.Query, ast.NoOp, ast.Assignment))
+                for statement in body[commits[0] + 1 :]
+            ):
                 self._fail_at(
-                    "Após COMMIT, só SELECT de resultado é suportado no BEGIN TRY",
+                    "Após COMMIT, só SELECT de resultado ou SET de variável é suportado no BEGIN TRY",
                     body[commits[0]].position,
                 )
             if self._contains_statement(body, ast.Return):
@@ -589,6 +594,7 @@ class Parser:
         while True:
             variable = self._expect_kind(TokenKind.PARAMETER, "Esperada variável após DECLARE")
             data_type = self._parse_data_type()
+            self._variable_types[variable.text.casefold()] = data_type
             declarations.append(ast.LocalVariable(variable.text, data_type, variable.start))
             if not self._match(","):
                 break
@@ -833,6 +839,7 @@ class Parser:
             if not (isinstance(default, ast.Literal) or signed_number):
                 self._fail("Valor padrão de parâmetro deve ser constante", start)
         output = self._parse_output_mode()
+        self._variable_types[token.text.casefold()] = data_type
         return ast.Parameter(token.text, data_type, token.start, output, default)
 
     def _parse_output_mode(self) -> bool:
@@ -1183,10 +1190,28 @@ class Parser:
             self._fail_at("CONVERT para BIT não é suportado", data_type.position)
         self._expect(",")
         expression = self._parse_expression()
-        if self._current().text == ",":
-            self._fail("CONVERT com estilo não é suportado")
+        if not self._match(","):
+            self._expect(")")
+            return ast.Cast(expression, data_type)
+        style = self._expect_kind(TokenKind.NUMBER, "Estilo de CONVERT deve ser um número")
+        if data_type.name not in {"VARCHAR", "NVARCHAR", "CHAR", "NCHAR"}:
+            self._fail_at("CONVERT com estilo só é suportado para texto", data_type.position)
+        source_type = self._known_type(expression)
+        if source_type is None:
+            self._fail_at(
+                "CONVERT com estilo exige variável, parâmetro ou CAST de tipo de origem conhecido",
+                style.start,
+            )
         self._expect(")")
-        return ast.Cast(expression, data_type)
+        return ast.Cast(expression, data_type, int(style.text), source_type)
+
+    def _known_type(self, expression: ast.Expression) -> ast.DataType | None:
+        """The T-SQL type of a variable, parameter or CAST, when the parser knows it."""
+        if isinstance(expression, ast.ParameterReference):
+            return self._variable_types.get(expression.name.casefold())
+        if isinstance(expression, ast.Cast):
+            return expression.data_type
+        return None
 
     def _parse_cast(self) -> ast.Cast:
         """CAST(expression AS type)."""

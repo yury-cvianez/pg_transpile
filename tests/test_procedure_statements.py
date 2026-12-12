@@ -446,6 +446,18 @@ class TryCatchTests(unittest.TestCase):
             converted,
         )
 
+    def test_variable_assignments_after_commit(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT TRANSACTION; "
+                "SET @n = 1; END TRY "
+                "BEGIN CATCH IF @@TRANCOUNT > 0 ROLLBACK; THROW; END CATCH",
+                "@n INT OUTPUT",
+            )
+        )
+
+        self.assertIn('        DELETE FROM "dbo"."T";\n        "p"."n" := 1;\n', converted)
+
     def test_try_without_transaction_with_temp_tables_and_results_when_catch_rethrows(self):
         converted = transpile_sql(
             procedure(

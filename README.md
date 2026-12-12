@@ -121,6 +121,8 @@ The parser converts:
   - Temporary tables, created with `CREATE TABLE #t` or `SELECT ... INTO #t`.
   - `SELECT @v = ...` assignments, which keep T-SQL semantics: zero rows leave the variables unchanged and the last row wins.
   - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.
+  - `CONVERT(text, date, style)` with styles 23, 103, 112, 120 and 121 for a variable, parameter or `CAST` of known date type, formatted as SQL Server does for that type.
+  - `CONCAT`, `LTRIM`/`RTRIM`, `ERROR_MESSAGE()` in `CATCH` and `IF XACT_STATE() <> 0 ROLLBACK`.
   - `CAST`, `CONVERT`, `OBJECT_ID('tempdb..#t')` and `DROP TABLE IF EXISTS #t` (temporary tables only: on a permanent table it would make the table a required Dependência, exactly when it may be missing).
   - `@@TRANCOUNT` outside `TRY`/`CATCH`, which is always 0 because the converted routine runs in the caller's transaction (docs/adr/0008).
   - `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `DISTINCT`, and scalar subqueries (one column, possibly correlated) in expressions.

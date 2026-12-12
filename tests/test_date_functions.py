@@ -149,6 +149,46 @@ class DateConstructionTests(unittest.TestCase):
                 expression(source)
 
 
+class ConvertStyleTests(unittest.TestCase):
+    def convert(self, expression: str) -> str:
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.f(@d DATE, @t DATETIME, @u DATETIME2, @v DATETIME2(3)) "
+            f"RETURNS VARCHAR(40) AS BEGIN RETURN {expression}; END"
+        )
+        return converted.split("\nSELECT ", 1)[1].split("\n$function$", 1)[0]
+
+    def test_date_styles_by_source_type(self):
+        cases = {
+            "CONVERT(VARCHAR(10), @d, 120)": "CAST(to_char(\"d\", 'YYYY-MM-DD') AS VARCHAR(10))",
+            "CONVERT(VARCHAR(30), @d, 121)": "CAST(to_char(\"d\", 'YYYY-MM-DD') AS VARCHAR(30))",
+            "CONVERT(VARCHAR(19), @t, 120)": "CAST(to_char(\"t\", 'YYYY-MM-DD HH24:MI:SS') AS VARCHAR(19))",
+            # DATETIME ticks are 1/300 s; SQL Server rounds them to milliseconds.
+            "CONVERT(VARCHAR(30), @t, 121)": (
+                "CAST(to_char(\"t\" + INTERVAL '500 microseconds', 'YYYY-MM-DD HH24:MI:SS.MS') AS VARCHAR(30))"
+            ),
+            # DATETIME2 shows 7 fraction digits; PostgreSQL keeps 6 (ADR 0007).
+            "CONVERT(VARCHAR(30), @u, 121)": "CAST(to_char(\"u\", 'YYYY-MM-DD HH24:MI:SS.US') || '0' AS VARCHAR(30))",
+            "CONVERT(VARCHAR(30), @v, 121)": "CAST(to_char(\"v\", 'YYYY-MM-DD HH24:MI:SS.FF3') AS VARCHAR(30))",
+            "CONVERT(NVARCHAR, @d, 103)": "CAST(to_char(\"d\", 'DD/MM/YYYY') AS VARCHAR(30))",
+            "CONVERT(CHAR(8), @t, 112)": "CAST(to_char(\"t\", 'YYYYMMDD') AS CHAR(8))",
+            "CONVERT(VARCHAR(10), @t, 23)": "CAST(to_char(\"t\", 'YYYY-MM-DD') AS VARCHAR(10))",
+            "CONVERT(VARCHAR(10), CAST(@t AS DATE), 120)": "CAST(to_char(CAST(\"t\" AS DATE), 'YYYY-MM-DD') AS VARCHAR(10))",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(self.convert(source), expected)
+
+    def test_rejects_unknown_style_type_or_target(self):
+        cases = {
+            "CONVERT(VARCHAR(10), @d, 101)": "Estilo de CONVERT não suportado: 101",
+            "CONVERT(VARCHAR(10), @d + 1, 120)": "tipo de origem conhecido",
+            "CONVERT(INT, @d, 120)": "CONVERT com estilo só é suportado para texto",
+        }
+        for source, message in cases.items():
+            with self.subTest(source=source), self.assertRaisesRegex(TranspileError, message):
+                self.convert(source)
+
+
 class DateFunctionsInProceduresTests(unittest.TestCase):
     def test_date_functions_are_builtins_not_dependencies(self):
         source_object = read_source_object(

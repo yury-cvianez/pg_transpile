@@ -92,6 +92,8 @@ class ScopeIdentity:
 class Cast:
     expression: Expression
     data_type: DataType
+    style: int | None = None  # CONVERT(type, value, style)
+    style_source_type: DataType | None = None  # the value's type, which the style formats
 
 
 @dataclass(frozen=True)

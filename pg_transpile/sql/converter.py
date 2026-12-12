@@ -4,7 +4,7 @@ import dataclasses
 import re
 
 from . import ast
-from .dates import date_function_type, is_date_function, render_date_function
+from .dates import date_function_type, is_date_function, render_date_function, style_to_char
 from .errors import TranspileError
 
 
@@ -1266,6 +1266,8 @@ def _expression(
             local_variable_names=local_variable_names,
         )
         data_type = expression.data_type
+        if expression.style is not None:
+            operand = style_to_char(operand, expression.style, expression.style_source_type, source)
         if data_type.name in {"CHAR", "NCHAR", "VARCHAR", "NVARCHAR"} and not data_type.arguments:
             # CAST/CONVERT default length in SQL Server is 30, not 1.
             data_type = dataclasses.replace(data_type, arguments=(30,))

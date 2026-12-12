@@ -7,7 +7,7 @@ BEGIN TRY
     BEGIN TRANSACTION;
     …
     COMMIT TRANSACTION;
-    SELECT …;            -- opcional: só SELECT de resultado depois do COMMIT
+    SELECT …;            -- opcional: só SELECT de resultado ou SET de variável depois do COMMIT
 END TRY
 BEGIN CATCH
     IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;   -- ou ROLLBACK; sempre o primeiro comando
@@ -33,6 +33,6 @@ No `BEGIN CATCH`, só `DROP TABLE IF EXISTS #t` é aceito. O PostgreSQL desfaz o
 ## Consequências
 
 - O momento do `COMMIT` muda. A Procedure convertida não confirma nada sozinha. Se quem chama estiver numa transação explícita, as alterações só valem quando ela for confirmada.
-- No SQL Server, se o `SELECT` posterior ao `COMMIT` falhar, o trabalho já confirmado permanece. Na conversão, tudo é desfeito. Abrir o cursor de resultado não executa a consulta, então essa falha só aparece no `FETCH` de quem chama, depois do `CALL`.
+- No SQL Server, se o `SELECT` ou `SET` posterior ao `COMMIT` falhar, o trabalho já confirmado permanece. Na conversão, tudo é desfeito, porque a rotina não confirma nada sozinha. O `SET` de variável foi aceito depois do `COMMIT` em 2026-12-12, pelo mesmo motivo do `SELECT`: não altera dados. Abrir o cursor de resultado não executa a consulta, então essa falha só aparece no `FETCH` de quem chama, depois do `CALL`.
 - Com `SELECT` de resultado num `BEGIN TRY` cujo `CATCH` relança, o SQL Server pode entregar linhas ao cliente antes do erro. Na conversão, quem chama recebe só o erro.
 - Valores de variáveis e de parâmetros `INOUT` alterados no TRY permanecem no CATCH, como no SQL Server.

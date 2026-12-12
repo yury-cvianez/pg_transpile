@@ -242,3 +242,44 @@ def _format(call: ast.FunctionCall, render: Render, source: str) -> str:
                 f"Padrão de FORMAT não suportado: {pattern.value}", source, call.position
             )
     return f"to_char({render(call.arguments[0])}, '{''.join(translated)}')"
+
+
+# CONVERT date styles: format with time, and whether the style shows the time.
+_STYLE_FORMATS = {
+    23: ("YYYY-MM-DD", False),
+    103: ("DD/MM/YYYY", False),
+    112: ("YYYYMMDD", False),
+    120: ("YYYY-MM-DD HH24:MI:SS", True),
+    121: ("YYYY-MM-DD HH24:MI:SS", True),
+}
+_STYLE_SOURCE_TYPES = {"DATE", "DATETIME", "SMALLDATETIME", "DATETIME2"}
+
+
+def style_to_char(value: str, style: int, source_type: ast.DataType, source: str) -> str:
+    """to_char for CONVERT(text, value, style), formatting like SQL Server
+    formats a value of ``source_type``; the caller casts to the target text type."""
+    if style not in _STYLE_FORMATS:
+        raise TranspileError(f"Estilo de CONVERT não suportado: {style}", source, source_type.position)
+    if source_type.name not in _STYLE_SOURCE_TYPES:
+        raise TranspileError(
+            f"CONVERT com estilo não suportado para o tipo {source_type.name}", source, source_type.position
+        )
+    pattern, shows_time = _STYLE_FORMATS[style]
+    if source_type.name == "DATE" and shows_time:
+        pattern = "YYYY-MM-DD"  # a DATE has no time to show
+    suffix = ""
+    if style == 121 and source_type.name != "DATE":
+        if source_type.name == "DATETIME":
+            # Ticks of 1/300 s (.9966667) show rounded to milliseconds (.997).
+            pattern += ".MS"
+            value = f"{value} + INTERVAL '500 microseconds'"
+        elif source_type.name == "SMALLDATETIME":
+            pattern += ".MS"
+        else:
+            digits = source_type.arguments[0] if source_type.arguments else 7
+            if digits == 7:
+                pattern += ".US"
+                suffix = " || '0'"  # PostgreSQL keeps microseconds (ADR 0007)
+            elif digits:
+                pattern += f".FF{digits}"
+    return f"to_char({value}, '{pattern}'){suffix}"
