@@ -122,6 +122,7 @@ The parser converts:
   - `SELECT @v = ...` assignments, which keep T-SQL semantics: zero rows leave the variables unchanged and the last row wins.
   - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.
   - `CONVERT` and `OBJECT_ID('tempdb..#t')`.
+  - Date functions `DATEADD`, `DATEDIFF`, `DATEPART`, `DATENAME`, `YEAR`/`MONTH`/`DAY`, `DATEFROMPARTS`, `EOMONTH`, `GETUTCDATE` and `FORMAT` with a date pattern, using the source server's `us_english` and `DATEFIRST 7` (docs/adr/0006).
   - Calls to other Procedures with `EXEC ... OUTPUT`.
   - `LOCAL` cursors with `FETCH NEXT` and `@@FETCH_STATUS`.
   - `TRY`/`CATCH`.

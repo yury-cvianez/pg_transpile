@@ -1,0 +1,159 @@
+import unittest
+
+from pg_transpile.transpiler import TranspileError, read_source_object, transpile_sql
+
+
+def expression(source_expression: str) -> str:
+    """The PostgreSQL rendering of one T-SQL expression over @d (DATE), @e (DATETIME) and @n (INT)."""
+    converted = transpile_sql(
+        "CREATE FUNCTION dbo.f(@d DATE, @e DATETIME, @n INT) RETURNS INT AS BEGIN "
+        f"RETURN {source_expression}; END"
+    )
+    return converted.split("\nSELECT ", 1)[1].split("\n$function$", 1)[0]
+
+
+class DateArithmeticTests(unittest.TestCase):
+    def test_dateadd_adds_an_interval_per_unit(self):
+        cases = {
+            "DATEADD(DAY, 1, @d)": "(\"d\" + 1 * INTERVAL '1 day')",
+            "DATEADD(dd, -@n, @e)": "(\"e\" + -\"n\" * INTERVAL '1 day')",
+            "DATEADD(MONTH, @n + 1, @d)": "(\"d\" + (\"n\" + 1) * INTERVAL '1 month')",
+            "DATEADD(QUARTER, 1, @d)": "(\"d\" + 1 * INTERVAL '3 months')",
+            "DATEADD(YEAR, 1, @d)": "(\"d\" + 1 * INTERVAL '1 year')",
+            "DATEADD(WEEK, 1, @d)": "(\"d\" + 1 * INTERVAL '7 days')",
+            "DATEADD(HOUR, 1, @e)": "(\"e\" + 1 * INTERVAL '1 hour')",
+            "DATEADD(MINUTE, 1, @e)": "(\"e\" + 1 * INTERVAL '1 minute')",
+            "DATEADD(SECOND, 1, @e)": "(\"e\" + 1 * INTERVAL '1 second')",
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expression(source), expected)
+
+    def test_datediff_counts_crossed_boundaries(self):
+        cases = {
+            "DATEDIFF(DAY, @d, @e)": '(CAST("e" AS DATE) - CAST("d" AS DATE))',
+            "DATEDIFF(MONTH, @d, @e)": (
+                'CAST((EXTRACT(YEAR FROM "e") - EXTRACT(YEAR FROM "d")) * 12'
+                ' + EXTRACT(MONTH FROM "e") - EXTRACT(MONTH FROM "d") AS INTEGER)'
+            ),
+            "DATEDIFF(YEAR, @d, @e)": 'CAST(EXTRACT(YEAR FROM "e") - EXTRACT(YEAR FROM "d") AS INTEGER)',
+            "DATEDIFF(QUARTER, @d, @e)": (
+                'CAST((EXTRACT(YEAR FROM "e") - EXTRACT(YEAR FROM "d")) * 4'
+                ' + EXTRACT(QUARTER FROM "e") - EXTRACT(QUARTER FROM "d") AS INTEGER)'
+            ),
+            # Weeks always start on Sunday for DATEDIFF, whatever DATEFIRST says.
+            "DATEDIFF(WEEK, @d, @e)": (
+                '(((CAST("e" AS DATE) - CAST(EXTRACT(DOW FROM "e") AS INTEGER))'
+                ' - (CAST("d" AS DATE) - CAST(EXTRACT(DOW FROM "d") AS INTEGER))) / 7)'
+            ),
+            "DATEDIFF(HOUR, @d, @e)": (
+                "CAST(EXTRACT(EPOCH FROM date_trunc('hour', CAST(\"e\" AS TIMESTAMP))"
+                " - date_trunc('hour', CAST(\"d\" AS TIMESTAMP))) / 3600 AS INTEGER)"
+            ),
+            "DATEDIFF(MINUTE, @d, @e)": (
+                "CAST(EXTRACT(EPOCH FROM date_trunc('minute', CAST(\"e\" AS TIMESTAMP))"
+                " - date_trunc('minute', CAST(\"d\" AS TIMESTAMP))) / 60 AS INTEGER)"
+            ),
+            "DATEDIFF(SECOND, @d, @e)": (
+                "CAST(EXTRACT(EPOCH FROM date_trunc('second', CAST(\"e\" AS TIMESTAMP))"
+                " - date_trunc('second', CAST(\"d\" AS TIMESTAMP))) / 1 AS INTEGER)"
+            ),
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expression(source), expected)
+
+
+class DatePartTests(unittest.TestCase):
+    def test_datepart_and_shorthands_return_integers(self):
+        cases = {
+            "DATEPART(YEAR, @d)": 'CAST(EXTRACT(YEAR FROM "d") AS INTEGER)',
+            "YEAR(@d)": 'CAST(EXTRACT(YEAR FROM "d") AS INTEGER)',
+            "MONTH(@d)": 'CAST(EXTRACT(MONTH FROM "d") AS INTEGER)',
+            "DAY(@d)": 'CAST(EXTRACT(DAY FROM "d") AS INTEGER)',
+            "DATEPART(QUARTER, @d)": 'CAST(EXTRACT(QUARTER FROM "d") AS INTEGER)',
+            "DATEPART(DAYOFYEAR, @d)": 'CAST(EXTRACT(DOY FROM "d") AS INTEGER)',
+            "DATEPART(HOUR, @e)": 'CAST(EXTRACT(HOUR FROM "e") AS INTEGER)',
+            "DATEPART(MINUTE, @e)": 'CAST(EXTRACT(MINUTE FROM "e") AS INTEGER)',
+            "DATEPART(SECOND, @e)": 'CAST(floor(EXTRACT(SECOND FROM "e")) AS INTEGER)',
+            # DATEFIRST 7 (us_english): Sunday is 1.
+            "DATEPART(WEEKDAY, @d)": '(CAST(EXTRACT(DOW FROM "d") AS INTEGER) + 1)',
+            # Week 1 holds January 1st; weeks start on Sunday.
+            "DATEPART(WEEK, @d)": (
+                "(CAST(EXTRACT(DOY FROM \"d\") + EXTRACT(DOW FROM date_trunc('year', "
+                'CAST("d" AS TIMESTAMP))) - 1 AS INTEGER) / 7 + 1)'
+            ),
+        }
+        for source, expected in cases.items():
+            with self.subTest(source=source):
+                self.assertEqual(expression(source), expected)
+
+    def test_datename_uses_english_names(self):
+        self.assertEqual(expression("DATENAME(MONTH, @d)"), "to_char(\"d\", 'FMMonth')")
+        self.assertEqual(expression("DATENAME(WEEKDAY, @d)"), "to_char(\"d\", 'FMDay')")
+        self.assertEqual(
+            expression("DATENAME(YEAR, @d)"), 'CAST(CAST(EXTRACT(YEAR FROM "d") AS INTEGER) AS TEXT)'
+        )
+
+    def test_rejects_unsupported_date_part(self):
+        with self.assertRaisesRegex(TranspileError, "Parte de data não suportada em DATEADD: NANOSECOND"):
+            expression("DATEADD(NANOSECOND, 1, @e)")
+        with self.assertRaisesRegex(TranspileError, "Parte de data não suportada em DATEPART: TZOFFSET"):
+            expression("DATEPART(TZOFFSET, @e)")
+
+
+class DateConstructionTests(unittest.TestCase):
+    def test_datefromparts_eomonth_and_utc_now(self):
+        self.assertEqual(expression("DATEFROMPARTS(YEAR(@d), 1, 1)"), 'make_date(CAST(EXTRACT(YEAR FROM "d") AS INTEGER), 1, 1)')
+        self.assertEqual(
+            expression("EOMONTH(@d)"),
+            "CAST(date_trunc('month', CAST(\"d\" AS TIMESTAMP)) + INTERVAL '1 month - 1 day' AS DATE)",
+        )
+        self.assertEqual(
+            expression("EOMONTH(@d, @n)"),
+            "CAST(date_trunc('month', CAST(\"d\" AS TIMESTAMP)) + (\"n\" + 1) * INTERVAL '1 month'"
+            " - INTERVAL '1 day' AS DATE)",
+        )
+        self.assertEqual(expression("GETUTCDATE()"), "(now() AT TIME ZONE 'UTC')")
+
+    def test_format_translates_date_pattern(self):
+        self.assertEqual(expression("FORMAT(@d, 'dd/MM/yyyy')"), "to_char(\"d\", 'DD/MM/YYYY')")
+        self.assertEqual(
+            expression("FORMAT(@e, 'yyyy-MM-dd HH:mm:ss')"), "to_char(\"e\", 'YYYY-MM-DD HH24:MI:SS')"
+        )
+
+    def test_rejects_format_outside_supported_date_patterns(self):
+        for source in ("FORMAT(@n, 'N2')", "FORMAT(@d, 'dd/MM/yyyy', 'pt-BR')", "FORMAT(@d, @n)"):
+            with self.subTest(source=source), self.assertRaisesRegex(TranspileError, "FORMAT"):
+                expression(source)
+
+
+class DateFunctionsInProceduresTests(unittest.TestCase):
+    def test_date_functions_are_builtins_not_dependencies(self):
+        source_object = read_source_object(
+            "CREATE PROCEDURE dbo.p @d DATE AS BEGIN "
+            "SELECT DATEDIFF(DAY, P.DataPedido, @d) AS dias, DATENAME(WEEKDAY, P.DataPedido) AS dia "
+            "FROM dbo.Pedidos P INNER JOIN dbo.Clientes C ON C.Id = P.ClienteID; END"
+        )
+
+        self.assertEqual(
+            {dependency.name for dependency in source_object.dependencies}, {"Pedidos", "Clientes"}
+        )
+
+    def test_result_columns_infer_date_function_types(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p @d DATE AS BEGIN "
+            "SELECT DATEADD(DAY, 1, @d) AS proximo, DATEDIFF(DAY, @d, @d) AS dias, "
+            "DATENAME(MONTH, @d) AS mes, EOMONTH(@d) AS fim, YEAR(@d) AS ano, "
+            "FORMAT(@d, 'dd/MM/yyyy') AS texto; END"
+        )
+
+        self.assertIn(
+            'RETURNS TABLE ("proximo" DATE, "dias" INTEGER, "mes" TEXT, "fim" DATE, '
+            '"ano" INTEGER, "texto" TEXT)',
+            converted,
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
