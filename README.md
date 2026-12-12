@@ -1,8 +1,24 @@
 # pg_transpile
 
-Reads SQL Server procedures, views, and functions and translates supported definitions for PostgreSQL, with the goal of preserving observable behavior.
+Reads SQL Server Procedures, Views, and Functions and translates supported definitions to PostgreSQL, with the goal of preserving observable behavior (behavioral equivalence). The work object is the SQL definition, not the data.
 
-## Connect and select objects
+## How it works
+
+A run goes through these steps, in order:
+
+1. **Credentials.** Reads the JSON file with the source (SQL Server) and target (PostgreSQL) connections and schemas.
+2. **Validation.** Checks SQL Server 2022, PostgreSQL 17 or 18, the source schema, and the existing target schema with `USAGE` and `CREATE` privileges. Any failure stops the run before selection.
+3. **Selection.** Lists the source schema's Functions, Views, and Procedures, in that order, and the operator marks what to migrate (see [Selecting objects](#selecting-objects)).
+4. **Read and convert.** Each selected object's definition is read and transpiled: lexer → parser (syntax tree) → PostgreSQL converter. The transpiler also decides the target object: a Procedure with a result `SELECT` and no `OUTPUT` parameters becomes a table-returning Function (docs/adr/0003). A conversion failure marks only that object as failed; a partial conversion is never created.
+5. **Skip existing objects.** An object already present in the target (same kind, name, and argument types) is not replaced.
+6. **Dependency order.** Selected objects are created after the selected objects they reference; without a dependency between them, selection order is kept.
+7. **Dependency check.** Before creating an object, every object it references (tables, Views, Functions, Procedures) must exist in PostgreSQL. References to the source database and schema use the target schema; references to other schemas are checked under the same schema name. An object with a missing reference waits and gets one more attempt at the end, in dependency order; if a reference is still missing, it fails with the pending references. A reference to another SQL Server database (`other_db.schema.object`) is reported as unresolved and is not rewritten.
+8. **Creation.** Each object is created in its own transaction (commit on success, rollback on failure), so one failure does not stop independent objects (docs/adr/0001).
+9. **Report.** Groups objects by kind (`✔` created, `↷` already in the target, `✘` failed), details each failure with its converted SQL when there is one, and ends with the totals. The exit code is `1` when any object failed, `130` when the selection is cancelled (Ctrl+C / EOF).
+
+The tool does not create databases or schemas, does not replace existing objects, and does not run the created routines to compare results.
+
+## Usage
 
 Install the declared dependencies:
 
@@ -10,7 +26,7 @@ Install the declared dependencies:
 python -m pip install -r requirements.txt
 ```
 
-Create a private JSON credentials file. It contains both the source and target database and schema; the transpilador reads it but does not create or delete it.
+Create a private JSON credentials file (keep it out of git). It contains both the source and target database and schema; the tool reads it but does not create or delete it.
 
 ```json
 {
@@ -32,13 +48,15 @@ Create a private JSON credentials file. It contains both the source and target d
 }
 ```
 
-Run the interactive connection and selection flow:
+Run:
 
 ```sh
 python -m pg_transpile --credentials /path/to/credentials.json
 ```
 
-The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source schema, and the existing target schema with `USAGE` and `CREATE` privileges. It lists Functions, Views, and Procedures in that order. Each non-empty list is shown in columns that fit the terminal, split into pages when it does not fit, with `[x]` beside the marked objects. Object numbers are positions in the full list and stay the same under a filter. Commands, one per line:
+### Selecting objects
+
+Each non-empty list (Functions, then Views, then Procedures) is shown in columns that fit the terminal, split into pages when it does not fit, with `[x]` beside the marked objects. Object numbers are positions in the full list and stay the same under a filter. Commands, one per line:
 
 - `1,3` or `1-3` marks objects; `-1,3` unmarks them. Numbers refer to the full list, so they also reach objects hidden by the filter.
 - `*` marks every object matching the current filter; `-*` unmarks them.
@@ -46,9 +64,39 @@ The tool verifies SQL Server 2022, PostgreSQL 17 or 18, the configured source sc
 - `>` and `<` move to the next and previous page; `?` shows the commands.
 - Enter confirms the marked objects (none if nothing is marked).
 
-Selected objects keep the order of the list. The final report groups objects by kind (`✔` created, `↷` already in the target, `✘` failed), then details each failure with its converted SQL when there is one, and ends with the totals. Colors are used only in an interactive terminal and are turned off by `NO_COLOR`. After all three selections, the selected objects are read, converted, and created in the configured PostgreSQL schema as one batch, ordered so that a selected object is created after the selected objects it references. Objects already present in the target are skipped; conversion or creation failures are reported per object and do not stop independent objects.
+Selected objects keep the order of the list. Colors are used only in an interactive terminal and are turned off by `NO_COLOR`.
 
-Before creating an object, the tool checks that every object it references (tables, Views, Functions, Procedures) exists in PostgreSQL. References to the source database and schema use the target schema; references to other schemas are checked under the same schema name. An object with a missing reference is not created and gets one more attempt at the end, in dependency order; if a reference is still missing, it fails with the pending references. A reference to another SQL Server database (`other_db.schema.object`) is reported as unresolved and is not rewritten.
+## Architecture
+
+```
+cli ──► MigrationRun ──► DatabaseConnector ──► SqlServerCatalog (source)
+            │                              └─► PostgresTarget  (target)
+            ├──► ObjectSelector (ConsoleSelector)
+            └──► transpiler ──► sql: lexer → parser → ast → converter
+                                         └─► references (Dependências)
+```
+
+| Module | Responsibility |
+| --- | --- |
+| `cli.py` | Entry point: arguments, the run, the final report and the exit code. |
+| `migration_run.py` | The workflow: validates, asks for the selection, converts the batch, orders by dependency, creates, and returns one result per object. Talks to the databases and the operator only through the `SourceCatalog`, `TargetCatalog`, `DatabaseConnector`, and `ObjectSelector` protocols. |
+| `adapters.py` | Concrete implementations of those protocols: `SqlServerCatalog` (`mssql-python`) reads catalogs and definitions; `PostgresTarget` (`psycopg2`) validates the target, checks existing objects and dependencies, and creates objects. |
+| `selection.py` | `ConsoleSelector`: paginated, filterable selection in the terminal. |
+| `console.py` | ANSI styling, enabled only on an interactive terminal without `NO_COLOR`. |
+| `credentials.py` | Loading and validation of the credentials file. |
+| `transpiler.py` | Public transpilation interface (`transpile_sql`) and `SourceObject`: one read of the source object, with the target object's kind and argument types and its dependencies. |
+| `sql/lexer.py`, `sql/parser.py`, `sql/ast.py` | Own lexer and recursive-descent parser for an explicit T-SQL subset, producing a syntax tree with source positions. No parsing library. |
+| `sql/converter.py` | Renders the syntax tree as PostgreSQL (PL/pgSQL for routines). |
+| `sql/references.py` | Extracts the objects a definition references (its Dependências). |
+
+Design decisions:
+
+- **Fail per object, not per run.** Each object is converted and created independently; unsupported syntax raises `TranspileError` with a source position and nothing partial is installed (docs/adr/0001).
+- **The transpiler decides the target object**, so the workflow does not parse SQL; it only orders, checks, and creates.
+- **Explicit boundaries.** Databases and the terminal sit behind small protocols; tests replace them with fakes.
+- **`TRY`/`CATCH` with a transaction** becomes an `EXCEPTION` block and the converted routine does not commit by itself (docs/adr/0002); **a Procedure with `OUTPUT` and a result set** returns the result in a `REFCURSOR` (docs/adr/0003).
+
+Vocabulary follows `GLOSSARY.md`; architecture decisions are in `docs/adr/`.
 
 ## Transpile supported definitions
 
@@ -104,9 +152,11 @@ Procedures with multiple sequential result sets cannot be represented as one Pos
 
 Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
 
-Run the automated tests with:
+## Tests
 
 ```sh
-python -m unittest discover -v
+python -m unittest
 ```
+
+Tests use the standard library `unittest`, with fake source and target catalogs; they do not need a database.
 
