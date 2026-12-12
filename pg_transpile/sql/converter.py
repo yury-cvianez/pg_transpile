@@ -65,6 +65,9 @@ _FUNCTION_NAMES = {
     "GETDATE": "now",
     "SYSDATETIME": "now",
     "CHARINDEX": "strpos",
+    "CONCAT": "concat",
+    "LTRIM": "ltrim",
+    "RTRIM": "rtrim",
 }
 _LOCAL_VARIABLE_BLOCK = "__locals"
 _ROW_COUNT_VARIABLE = "__row_count"
@@ -89,8 +92,16 @@ def _rewrite_object_id(args: list[str], source: str) -> str:
     return f"to_regclass({_literal('pg_temp.' + _quote(match.group(1)))})"
 
 
+def _rewrite_error_message(args: list[str], source: str) -> str:
+    """ERROR_MESSAGE() in BEGIN CATCH: the message of the error being handled."""
+    if args:
+        raise TranspileError("ERROR_MESSAGE não recebe argumentos", source, 0)
+    return "SQLERRM"
+
+
 _FUNCTION_REWRITES = {
     "CHARINDEX": _rewrite_charindex,
+    "ERROR_MESSAGE": _rewrite_error_message,
     "OBJECT_ID": _rewrite_object_id,
 }
 

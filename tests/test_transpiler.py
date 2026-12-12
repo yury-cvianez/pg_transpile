@@ -386,6 +386,14 @@ END"""
         with self.assertRaisesRegex(TranspileError, "MAX só é suportado"):
             transpile_sql("CREATE FUNCTION dbo.f(@n DECIMAL(MAX)) RETURNS INT AS BEGIN RETURN 1; END")
 
+    def test_concat_and_trims(self):
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.f(@a NVARCHAR(10), @n INT) RETURNS NVARCHAR(30) AS BEGIN "
+            "RETURN CONCAT('Pedido ', @n, ': ', LTRIM(RTRIM(@a))); END"
+        )
+
+        self.assertIn("""SELECT concat('Pedido ', "n", ': ', ltrim(rtrim("a")))""", converted)
+
     def test_column_alias_without_as(self):
         converted = transpile_sql(
             "CREATE VIEW dbo.v AS SELECT VC.IdCliente ClienteID, VC.Nome [NomeCliente] "

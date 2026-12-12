@@ -134,6 +134,17 @@ class Parser:
             for _ in range(4):
                 self._advance()
             keyword = "ROLLBACK"
+        if (
+            # IF XACT_STATE() <> 0 ROLLBACK: same guard as IF @@TRANCOUNT > 0.
+            keyword == "IF"
+            and self._peek(1).text.upper() == "XACT_STATE"
+            and [self._peek(offset).text for offset in (2, 3, 5)] == ["(", ")", "0"]
+            and self._peek(4).text in {"<>", "!="}
+            and self._peek(6).text.upper() == "ROLLBACK"
+        ):
+            for _ in range(6):
+                self._advance()
+            keyword = "ROLLBACK"
         if self._match("ROLLBACK"):
             token = self._previous()
             self._match("TRAN") or self._match("TRANSACTION")
@@ -1129,6 +1140,13 @@ class Parser:
                 parts.append(self._parse_identifier_part().text)
             name = ast.Identifier(tuple(parts), token.start)
             if self._match("("):
+                function = name.parts[0].upper() if len(name.parts) == 1 else None
+                if function == "XACT_STATE":
+                    self._fail_at(
+                        "XACT_STATE só é suportado em IF XACT_STATE() <> 0 ROLLBACK", token.start
+                    )
+                if function == "ERROR_MESSAGE" and not self._catch_depth:
+                    self._fail_at("ERROR_MESSAGE só é suportado em BEGIN CATCH", token.start)
                 arguments = []
                 distinct = self._match("DISTINCT")
                 if distinct and not (

@@ -360,6 +360,35 @@ class TableLockHintTests(unittest.TestCase):
             transpile_sql("CREATE VIEW dbo.v AS SELECT T.a FROM dbo.T T WITH (UPDLOCK)")
 
 
+class CatchFunctionTests(unittest.TestCase):
+    def test_xact_state_rollback_and_error_message_in_catch(self):
+        converted = transpile_sql(
+            procedure(
+                "BEGIN TRY BEGIN TRANSACTION; DELETE FROM dbo.T; COMMIT TRANSACTION; END TRY "
+                "BEGIN CATCH IF XACT_STATE() <> 0 ROLLBACK TRANSACTION; "
+                "SET @m = ERROR_MESSAGE(); THROW; END CATCH",
+                "@m NVARCHAR(4000) OUTPUT",
+            )
+        )
+
+        self.assertIn(
+            "    EXCEPTION WHEN OTHERS THEN\n"
+            '        "p"."m" := SQLERRM;\n'
+            "        RAISE;\n",
+            converted,
+        )
+        self.assertNotIn("XACT_STATE", converted)
+
+    def test_rejects_catch_functions_elsewhere(self):
+        cases = {
+            "SET @m = ERROR_MESSAGE();": "ERROR_MESSAGE só é suportado em BEGIN CATCH",
+            "IF XACT_STATE() <> 0 SET @m = 'x';": "XACT_STATE",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@m NVARCHAR(10) OUTPUT"))
+
+
 class TranCountTests(unittest.TestCase):
     def test_trancount_outside_try_is_zero(self):
         # The converted routine never opens or commits a transaction (ADR 0008).
