@@ -94,6 +94,14 @@ _FUNCTION_REWRITES = {
 }
 
 
+def is_builtin_function(name: ast.Identifier) -> bool:
+    """A T-SQL function the converter maps to PostgreSQL, not a user Function."""
+    return len(name.parts) == 1 and (
+        name.parts[0].upper() in _FUNCTION_NAMES
+        or name.parts[0].upper() in _FUNCTION_REWRITES
+    )
+
+
 def convert(
     definition: ast.Definition,
     source: str = "",

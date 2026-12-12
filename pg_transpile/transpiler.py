@@ -7,6 +7,7 @@ from .sql import ast
 from .sql.converter import convert, postgres_data_type, procedure_converts_to_function
 from .sql.errors import TranspileError
 from .sql.parser import parse
+from .sql.references import Dependency, DependencyKind, dependencies, without_database
 
 
 class ObjectKind(Enum):
@@ -29,11 +30,16 @@ class SourceObject:
     A Procedure with a result set becomes a table Function, unless it also has
     OUTPUT parameters (ADR 0003). ``target_argument_types`` identifies the
     Objeto de destino: PostgreSQL types of the input and INOUT parameters.
+    ``schema`` and ``name`` are the source name (schema None when unqualified);
+    ``dependencies`` are the objects it references, named as in the source.
     """
 
     source_kind: ObjectKind
     target_kind: ObjectKind
     target_argument_types: tuple[str, ...]
+    schema: str | None
+    name: str
+    dependencies: tuple[Dependency, ...]
     _definition: ast.Definition
     _source: str
 
@@ -49,13 +55,21 @@ class SourceObject:
     def to_target_sql(
         self,
         *,
+        source_database: str | None = None,
         source_schema: str | None = None,
         target_schema: str | None = None,
         result_columns: tuple[tuple[str, str], ...] | None = None,
     ) -> str:
-        """The PostgreSQL definition of the Objeto de destino."""
+        """The PostgreSQL definition of the Objeto de destino.
+
+        Names qualified by ``source_database`` map like the source schema; a
+        reference to another database raises TranspileError.
+        """
+        definition = self._definition
+        if source_database:
+            definition = without_database(definition, source_database)
         return convert(
-            self._definition,
+            definition,
             self._source,
             source_schema=source_schema,
             target_schema=target_schema,
@@ -78,6 +92,9 @@ def read_source_object(source: str) -> SourceObject:
             postgres_data_type(parameter.data_type, source)
             for parameter in getattr(definition, "parameters", ())
         ),
+        schema=definition.name.parts[-2] if len(definition.name.parts) > 1 else None,
+        name=definition.name.parts[-1],
+        dependencies=dependencies(definition),
         _definition=definition,
         _source=source,
     )
@@ -103,6 +120,8 @@ def transpile_sql(
 
 
 __all__ = [
+    "Dependency",
+    "DependencyKind",
     "ObjectKind",
     "SourceObject",
     "TranspileError",

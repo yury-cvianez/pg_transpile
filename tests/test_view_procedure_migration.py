@@ -100,6 +100,9 @@ class MemoryTarget:
     def function_exists(self, _name, _argument_types=None):
         return False
 
+    def dependency_exists(self, _kind, _schema, _name):
+        return True
+
     def create_view(self, sql):
         if '"db_error_view"' in sql:
             raise RuntimeError("view creation failed")

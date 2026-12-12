@@ -7,7 +7,7 @@ from typing import ContextManager, Protocol, Sequence
 
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
-from .transpiler import ObjectKind, read_source_object
+from .transpiler import DependencyKind, ObjectKind, read_source_object
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,10 @@ class TargetCatalog(Protocol):
 
     def create_procedure(self, sql: str) -> None: ...
 
+    def dependency_exists(self, kind: DependencyKind, schema: str, name: str) -> bool:
+        """Whether a relation (table or View), Function or Procedure exists."""
+        ...
+
 
 class DatabaseConnector(Protocol):
     def connect(
@@ -89,7 +93,7 @@ class ObjectSelector(Protocol):
 
 
 class MigrationRun:
-    """Connect, select objects, and migrate supported objects independently."""
+    """Connect, select objects, and migrate them in dependency order (ADR 0001)."""
 
     def __init__(
         self,
@@ -107,15 +111,15 @@ class MigrationRun:
             source.validate()
             target.validate()
             selected: dict[ObjectKind, tuple[str, ...]] = {}
-            migrations: dict[ObjectKind, tuple[ObjectMigrationResult, ...]] = {}
-            for kind in (ObjectKind.FUNCTION, ObjectKind.VIEW, ObjectKind.PROCEDURE):
+            for kind in _KINDS:
                 names = tuple(source.list_objects(kind))
                 choices = tuple(self._selector.select(kind, names)) if names else ()
                 _validate_selection(kind, names, choices)
                 selected[kind] = choices
-                migrations[kind] = _migrate_objects(
-                    choices, kind, source, target, credentials
-                )
+            results = _migrate_batch(selected, source, target, credentials)
+
+        def migrations(kind: ObjectKind) -> tuple[ObjectMigrationResult, ...]:
+            return tuple(results[kind, name] for name in selected[kind])
 
         return MigrationRunResult(
             selection=MigrationSelection(
@@ -123,75 +127,221 @@ class MigrationRun:
                 views=selected[ObjectKind.VIEW],
                 procedures=selected[ObjectKind.PROCEDURE],
             ),
-            function_migrations=migrations[ObjectKind.FUNCTION],
-            view_migrations=migrations[ObjectKind.VIEW],
-            procedure_migrations=migrations[ObjectKind.PROCEDURE],
+            function_migrations=migrations(ObjectKind.FUNCTION),
+            view_migrations=migrations(ObjectKind.VIEW),
+            procedure_migrations=migrations(ObjectKind.PROCEDURE),
         )
 
 
-def _migrate_objects(
-    names: tuple[str, ...],
-    kind: ObjectKind,
+_KINDS = (ObjectKind.FUNCTION, ObjectKind.VIEW, ObjectKind.PROCEDURE)
+
+
+@dataclass(frozen=True)
+class _TargetDependency:
+    """A Dependência named as it must exist in the PostgreSQL destination."""
+
+    kind: DependencyKind
+    schema: str
+    name: str
+
+    def __str__(self) -> str:
+        label = {
+            DependencyKind.RELATION: "tabela ou View",
+            DependencyKind.FUNCTION: "Function",
+            DependencyKind.PROCEDURE: "Procedure",
+        }[self.kind]
+        return f'"{self.schema}"."{self.name}" ({label})'
+
+
+@dataclass(frozen=True)
+class _ConvertedObject:
+    """A selected object converted and waiting for its Dependências."""
+
+    kind: ObjectKind
+    name: str
+    target_kind: ObjectKind
+    sql: str
+    target_name: tuple[str, str]
+    dependencies: tuple[_TargetDependency, ...]
+
+
+def _migrate_batch(
+    selected: dict[ObjectKind, tuple[str, ...]],
     source: SourceCatalog,
     target: TargetCatalog,
     credentials: MigrationCredentials,
-) -> tuple[ObjectMigrationResult, ...]:
-    results = []
-    for name in names:
-        converted_sql = None
-        target_kind = kind
-        try:
-            # A Function or View keeps its kind, so an existing one is skipped
-            # without reading its definition. A Procedure's Objeto de destino
-            # (kind and signature) is only known after reading it (ADR 0003).
-            if kind is not ObjectKind.PROCEDURE and _object_exists(target, kind, name):
-                results.append(
-                    ObjectMigrationResult(name, MigrationStatus.SKIPPED, target_kind=kind)
-                )
-                continue
-            definition = _object_definition(source, kind, name)
-            if not definition:
-                raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
-            source_object = read_source_object(definition)
-            if source_object.source_kind is not kind:
-                raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
-            target_kind = source_object.target_kind
-            if kind is ObjectKind.PROCEDURE and _object_exists(
-                target, target_kind, name, source_object.target_argument_types
-            ):
-                results.append(
-                    ObjectMigrationResult(
-                        name, MigrationStatus.SKIPPED, target_kind=target_kind
-                    )
-                )
-                continue
-            result_columns = None
-            if source_object.needs_result_columns:
-                describe_result = getattr(source, "get_procedure_result_columns", None)
-                if describe_result is not None:
-                    result_columns = describe_result(name)
-            converted_sql = source_object.to_target_sql(
-                source_schema=credentials.source.schema,
-                target_schema=credentials.target.schema,
-                result_columns=result_columns,
+) -> dict[tuple[ObjectKind, str], ObjectMigrationResult]:
+    """Convert every selected object, then create them in dependency order.
+
+    An object whose Dependências are missing in the destination is blocked and
+    gets one more attempt at the end, in dependency order; nothing is created
+    while a Dependência is missing.
+    """
+    results: dict[tuple[ObjectKind, str], ObjectMigrationResult] = {}
+    converted = []
+    for kind in _KINDS:
+        for name in selected[kind]:
+            outcome = _convert_object(kind, name, source, target, credentials)
+            if isinstance(outcome, ObjectMigrationResult):
+                results[kind, name] = outcome
+            else:
+                converted.append(outcome)
+
+    blocked = []
+    for item in _dependency_order(converted):
+        if _missing_dependencies(target, item):
+            blocked.append(item)
+        else:
+            results[item.kind, item.name] = _create(target, item)
+    for item in blocked:
+        missing = _missing_dependencies(target, item)
+        if missing:
+            results[item.kind, item.name] = ObjectMigrationResult(
+                item.name,
+                MigrationStatus.FAILED,
+                error="Dependências pendentes no destino após nova tentativa: "
+                + ", ".join(str(dependency) for dependency in missing),
+                target_kind=item.target_kind,
             )
-            _create_object(target, target_kind, converted_sql)
-            results.append(
-                ObjectMigrationResult(
-                    name, MigrationStatus.CREATED, target_kind=target_kind
+        else:
+            results[item.kind, item.name] = _create(target, item)
+    return results
+
+
+def _convert_object(
+    kind: ObjectKind,
+    name: str,
+    source: SourceCatalog,
+    target: TargetCatalog,
+    credentials: MigrationCredentials,
+) -> ObjectMigrationResult | _ConvertedObject:
+    target_kind = kind
+    try:
+        # A Function or View keeps its kind, so an existing one is skipped
+        # without reading its definition. A Procedure's Objeto de destino
+        # (kind and signature) is only known after reading it (ADR 0003).
+        if kind is not ObjectKind.PROCEDURE and _object_exists(target, kind, name):
+            return ObjectMigrationResult(name, MigrationStatus.SKIPPED, target_kind=kind)
+        definition = _object_definition(source, kind, name)
+        if not definition:
+            raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
+        source_object = read_source_object(definition)
+        if source_object.source_kind is not kind:
+            raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
+        target_kind = source_object.target_kind
+        if kind is ObjectKind.PROCEDURE and _object_exists(
+            target, target_kind, name, source_object.target_argument_types
+        ):
+            return ObjectMigrationResult(
+                name, MigrationStatus.SKIPPED, target_kind=target_kind
+            )
+        other_databases = [
+            dependency
+            for dependency in source_object.dependencies
+            if dependency.database is not None
+            and dependency.database.casefold() != credentials.source.database.casefold()
+        ]
+        if other_databases:
+            raise MigrationError(
+                "Dependência em outro banco SQL Server não é resolvida na primeira versão: "
+                + ", ".join(
+                    f"{dependency.database}.{dependency.schema}.{dependency.name}"
+                    for dependency in other_databases
                 )
             )
-        except Exception as error:
-            results.append(
-                ObjectMigrationResult(
-                    name,
-                    MigrationStatus.FAILED,
-                    sql=converted_sql,
-                    error=str(error),
-                    target_kind=target_kind,
-                )
+        result_columns = None
+        if source_object.needs_result_columns:
+            describe_result = getattr(source, "get_procedure_result_columns", None)
+            if describe_result is not None:
+                result_columns = describe_result(name)
+        sql = source_object.to_target_sql(
+            source_database=credentials.source.database,
+            source_schema=credentials.source.schema,
+            target_schema=credentials.target.schema,
+            result_columns=result_columns,
+        )
+    except Exception as error:
+        return ObjectMigrationResult(
+            name, MigrationStatus.FAILED, error=str(error), target_kind=target_kind
+        )
+
+    def in_target(schema: str | None) -> str:
+        if schema is None or schema.casefold() == credentials.source.schema.casefold():
+            return credentials.target.schema
+        return schema
+
+    return _ConvertedObject(
+        kind=kind,
+        name=name,
+        target_kind=target_kind,
+        sql=sql,
+        target_name=(in_target(source_object.schema), source_object.name),
+        dependencies=tuple(
+            dict.fromkeys(
+                _TargetDependency(dependency.kind, in_target(dependency.schema), dependency.name)
+                for dependency in source_object.dependencies
             )
-    return tuple(results)
+        ),
+    )
+
+
+def _dependency_order(items: list[_ConvertedObject]) -> list[_ConvertedObject]:
+    """Selected objects after the selected objects they depend on, otherwise in
+    selection order; a cycle keeps selection order."""
+
+    def key(schema: str, name: str) -> tuple[str, str]:
+        return schema.casefold(), name.casefold()
+
+    providers: dict[tuple[str, str], list[_ConvertedObject]] = {}
+    for item in items:
+        providers.setdefault(key(*item.target_name), []).append(item)
+
+    def waits_for(item: _ConvertedObject) -> list[_ConvertedObject]:
+        return [
+            provider
+            for dependency in item.dependencies
+            for provider in providers.get(key(dependency.schema, dependency.name), ())
+            if provider is not item
+        ]
+
+    ordered: list[_ConvertedObject] = []
+    remaining = list(items)
+    while remaining:
+        ready = next(
+            (
+                item
+                for item in remaining
+                if all(any(provider is done for done in ordered) for provider in waits_for(item))
+            ),
+            remaining[0],
+        )
+        ordered.append(ready)
+        remaining.remove(ready)
+    return ordered
+
+
+def _missing_dependencies(
+    target: TargetCatalog, item: _ConvertedObject
+) -> list[_TargetDependency]:
+    return [
+        dependency
+        for dependency in item.dependencies
+        if not target.dependency_exists(dependency.kind, dependency.schema, dependency.name)
+    ]
+
+
+def _create(target: TargetCatalog, item: _ConvertedObject) -> ObjectMigrationResult:
+    try:
+        _create_object(target, item.target_kind, item.sql)
+    except Exception as error:
+        return ObjectMigrationResult(
+            item.name,
+            MigrationStatus.FAILED,
+            sql=item.sql,
+            error=str(error),
+            target_kind=item.target_kind,
+        )
+    return ObjectMigrationResult(item.name, MigrationStatus.CREATED, target_kind=item.target_kind)
 
 
 def _object_definition(source: SourceCatalog, kind: ObjectKind, name: str) -> str | None:

@@ -2,6 +2,7 @@ import unittest
 
 from pg_transpile.adapters import PostgresTarget, SqlServerCatalog
 from pg_transpile.credentials import SourceCredentials, TargetCredentials
+from pg_transpile.transpiler import DependencyKind
 
 
 class FakeCursor:
@@ -130,6 +131,22 @@ class CatalogAdapterTests(unittest.TestCase):
         self.assertIn("proc.proargtypes::text", cursor.query)
         self.assertEqual(cursor.parameters, ("app", "ReadValue", 1, ["INTEGER"]))
         self.assertTrue(cursor.closed)
+
+    def test_postgres_checks_dependency_by_kind_in_its_own_schema(self):
+        credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
+        for kind, fragment in (
+            (DependencyKind.RELATION, "relation.relkind IN ('r', 'p', 'v', 'm', 'f')"),
+            (DependencyKind.FUNCTION, "proc.prokind = 'f'"),
+            (DependencyKind.PROCEDURE, "proc.prokind = 'p'"),
+        ):
+            with self.subTest(kind=kind):
+                cursor = FakeCursor(row=(False,))
+                target = PostgresTarget(FakeConnection(cursor), credentials)
+
+                self.assertFalse(target.dependency_exists(kind, "sales", "Orders"))
+                self.assertIn(fragment, cursor.query)
+                self.assertEqual(cursor.parameters, ("sales", "Orders"))
+                self.assertTrue(cursor.closed)
 
     def test_postgres_checks_view_and_procedure_in_configured_schema(self):
         view_cursor = FakeCursor(row=(True,))

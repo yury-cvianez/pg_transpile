@@ -5,7 +5,7 @@ from typing import Iterator
 
 from .credentials import MigrationCredentials, SourceCredentials, TargetCredentials
 from .errors import MigrationError
-from .migration_run import ObjectKind
+from .transpiler import DependencyKind, ObjectKind
 
 
 class SqlServerCatalog:
@@ -231,6 +231,42 @@ class PostgresTarget:
                 "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' '))",
                 (self._schema, name, len(argument_types), list(argument_types)),
             )
+            row = cursor.fetchone()
+            return bool(row and row[0])
+        finally:
+            cursor.close()
+
+    _DEPENDENCY_QUERIES = {
+        DependencyKind.RELATION: (
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_class AS relation "
+            "JOIN pg_catalog.pg_namespace AS target_schema "
+            "ON target_schema.oid = relation.relnamespace "
+            "WHERE target_schema.nspname = %s AND relation.relname = %s "
+            "AND relation.relkind IN ('r', 'p', 'v', 'm', 'f'))"
+        ),
+        DependencyKind.FUNCTION: (
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+            "JOIN pg_catalog.pg_namespace AS target_schema "
+            "ON target_schema.oid = proc.pronamespace "
+            "WHERE target_schema.nspname = %s AND proc.proname = %s "
+            "AND proc.prokind = 'f')"
+        ),
+        DependencyKind.PROCEDURE: (
+            "SELECT EXISTS ("
+            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+            "JOIN pg_catalog.pg_namespace AS target_schema "
+            "ON target_schema.oid = proc.pronamespace "
+            "WHERE target_schema.nspname = %s AND proc.proname = %s "
+            "AND proc.prokind = 'p')"
+        ),
+    }
+
+    def dependency_exists(self, kind: DependencyKind, schema: str, name: str) -> bool:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(self._DEPENDENCY_QUERIES[kind], (schema, name))
             row = cursor.fetchone()
             return bool(row and row[0])
         finally:
