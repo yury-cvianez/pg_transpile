@@ -10,8 +10,8 @@ BEGIN TRY
     SELECT …;            -- opcional: só SELECT de resultado ou SET de variável depois do COMMIT
 END TRY
 BEGIN CATCH
-    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;   -- ou ROLLBACK; sempre o primeiro comando
-    …                    -- sem DML
+    IF @@TRANCOUNT > 0 ROLLBACK TRANSACTION;   -- ou IF XACT_STATE() <> 0 ROLLBACK, ou ROLLBACK; sempre o primeiro comando
+    …                    -- sem DML; ERROR_MESSAGE() vira SQLERRM
     THROW;               -- opcional
 END CATCH
 ```
