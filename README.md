@@ -7,7 +7,7 @@ Reads SQL Server Procedures, Views, and Functions and translates supported defin
 A run goes through these steps, in order:
 
 1. **Credentials.** Reads the JSON file with the source (SQL Server) and target (PostgreSQL) connections and schemas.
-2. **Validation.** Checks SQL Server 2022, PostgreSQL 17 or 18, the source schema, and the existing target schema with `USAGE` and `CREATE` privileges. Any failure stops the run before selection.
+2. **Validation.** Checks SQL Server 2022, PostgreSQL 17 or 18, the source schema, and the existing target schema with `USAGE` and `CREATE` privileges. Any failure stops the run before selection. Source queries wait at most 30 seconds for a lock (`SET LOCK_TIMEOUT`): an open transaction with uncommitted DDL in another session (for example an editor in manual-commit mode) locks the catalog, and the run fails asking for a `COMMIT` or `ROLLBACK` in that session instead of waiting forever.
 3. **Selection.** Lists the source schema's Functions, Views, and Procedures, in that order, and the operator marks what to migrate (see [Selecting objects](#selecting-objects)).
 4. **Read and convert.** Each selected object's definition is read and transpiled: lexer → parser (syntax tree) → PostgreSQL converter. The transpiler also decides the target object: a Procedure with a result `SELECT` becomes a Function; without one it stays a Procedure (docs/adr/0005). A conversion failure marks only that object as failed; a partial conversion is never created.
 5. **Skip existing objects.** An object already present in the target (same kind, name, and argument types) is not replaced.

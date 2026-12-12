@@ -7,6 +7,25 @@ from .credentials import MigrationCredentials, SourceCredentials, TargetCredenti
 from .errors import MigrationError
 from .transpiler import DependencyKind, ObjectKind
 
+# How long a source query waits for a lock before failing (SET LOCK_TIMEOUT).
+# SQL Server's default waits forever, so an uncommitted DDL in another session
+# (an editor in manual-commit mode) would hang the catalog reads silently.
+SOURCE_LOCK_TIMEOUT_MS = 30_000
+_SQL_SERVER_LOCK_TIMEOUT_ERROR = 1222
+
+
+def _is_lock_timeout(error: Exception) -> bool:
+    return getattr(error, "native_error", None) == _SQL_SERVER_LOCK_TIMEOUT_ERROR
+
+
+def _locked_catalog_error() -> MigrationError:
+    seconds = SOURCE_LOCK_TIMEOUT_MS // 1000
+    return MigrationError(
+        "O catálogo do SQL Server de origem está bloqueado por uma transação aberta em outra "
+        f"sessão (espera de {seconds} s esgotada), por exemplo um CREATE/ALTER sem COMMIT em um "
+        "editor SQL. Faça COMMIT ou ROLLBACK nessa sessão e tente novamente."
+    )
+
 
 class SqlServerCatalog:
     _FUNCTION_TYPES = ("AF", "FN", "FS", "FT", "IF", "TF")
@@ -30,7 +49,9 @@ class SqlServerCatalog:
                 raise MigrationError(f"O schema de origem '{self._schema}' não existe ou não está visível.")
         except MigrationError:
             raise
-        except Exception:
+        except Exception as error:
+            if _is_lock_timeout(error):
+                raise _locked_catalog_error() from None
             raise MigrationError("Não foi possível validar a origem SQL Server.") from None
         finally:
             cursor.close()
@@ -60,7 +81,9 @@ class SqlServerCatalog:
         try:
             cursor.execute(query, parameters)
             return tuple(row[0] for row in cursor.fetchall())
-        except Exception:
+        except Exception as error:
+            if _is_lock_timeout(error):
+                raise _locked_catalog_error() from None
             raise MigrationError(
                 f"Não foi possível listar {kind.value.lower()}s no SQL Server de origem."
             ) from None
@@ -95,7 +118,9 @@ class SqlServerCatalog:
                 (row[1] or f"column_{row[0]}", row[2])
                 for row in rows
             )
-        except Exception:
+        except Exception as error:
+            if _is_lock_timeout(error):
+                raise _locked_catalog_error() from None
             # Static SQL Server metadata is unavailable for some valid procedures,
             # especially those that create local temporary tables. The converter
             # can still infer a result type from a parsed temporary-table definition.
@@ -121,7 +146,9 @@ class SqlServerCatalog:
             cursor.execute(query, parameters)
             row = cursor.fetchone()
             return row[0] if row else None
-        except Exception:
+        except Exception as error:
+            if _is_lock_timeout(error):
+                raise _locked_catalog_error() from None
             raise MigrationError(
                 f"Não foi possível ler a definição da {kind.value} '{name}' no SQL Server."
             ) from None
@@ -336,7 +363,7 @@ def _connect_sql_server(credentials: SourceCredentials):
             "O driver mssql-python não está instalado. Instale as dependências do projeto."
         ) from None
     try:
-        return connect(
+        connection = connect(
             server=credentials.server,
             database=credentials.database,
             uid=credentials.user,
@@ -346,6 +373,16 @@ def _connect_sql_server(credentials: SourceCredentials):
         )
     except Exception as e:
         raise MigrationError(f"Não foi possível conectar ao SQL Server de origem. {e}") from None
+    try:
+        cursor = connection.cursor()
+        try:
+            cursor.execute(f"SET LOCK_TIMEOUT {SOURCE_LOCK_TIMEOUT_MS}")
+        finally:
+            cursor.close()
+    except Exception as e:
+        connection.close()
+        raise MigrationError(f"Não foi possível configurar a sessão do SQL Server de origem. {e}") from None
+    return connection
 
 
 def _connect_postgres(credentials: TargetCredentials):
