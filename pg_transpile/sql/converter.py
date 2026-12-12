@@ -327,6 +327,10 @@ def _statements(
     for index, statement in enumerate(statements):
         following = statements[index + 1] if index + 1 < len(statements) else None
         capture = following is not None and _reads_row_count(following)
+        if isinstance(statement, ast.LOCKING_STATEMENTS) and ast.locked_tables(statement.select):
+            lines.extend(
+                _row_lock(statement.select, source, variable_names, indent, source_schema, target_schema, options)
+            )
         lines.extend(
             _statement(
                 statement,
@@ -342,6 +346,43 @@ def _statements(
         if capture and isinstance(statement, (ast.Insert, ast.Update, ast.Delete)):
             lines.append(f"{'    ' * indent}GET DIAGNOSTICS {row_count} = ROW_COUNT;")
     return lines
+
+
+def _row_lock(
+    select: ast.SelectStatement,
+    source: str,
+    variable_names: set[str],
+    indent: int,
+    source_schema: str | None,
+    target_schema: str | None,
+    options: dict,
+) -> list[str]:
+    """Lock the rows a SELECT WITH (UPDLOCK) reads, before it runs (ADR 0009).
+
+    A separate PERFORM keeps the SELECT as it is: PostgreSQL rejects FOR
+    UPDATE together with aggregates, GROUP BY or DISTINCT.
+    """
+    if select.ctes:
+        raise TranspileError("UPDLOCK em SELECT com WITH não é suportado", source, 0)
+    lock_query = ast.SelectStatement(
+        (ast.SelectItem(ast.Literal("1")),), select.source, select.joins, select.predicate
+    )
+    rendered = _select(
+        lock_query,
+        source,
+        source_schema,
+        target_schema,
+        variable_names=variable_names,
+        variable_qualifier=options.get("variable_qualifier"),
+        variable_renames=options.get("variable_renames"),
+        local_variable_names=options.get("local_variable_names"),
+    )
+    tables = ", ".join(
+        _quote(table.alias or table.name.parts[-1].lstrip("#")) for table in ast.locked_tables(select)
+    )
+    pad = "    " * indent
+    query = "PERFORM" + rendered.removeprefix("SELECT")
+    return [pad + query.replace("\n", "\n" + pad) + f"\n{pad}FOR UPDATE OF {tables};"]
 
 
 def _statement(

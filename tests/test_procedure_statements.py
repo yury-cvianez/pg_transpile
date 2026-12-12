@@ -315,6 +315,51 @@ class UpdateFromTests(unittest.TestCase):
                 transpile_sql(procedure(body))
 
 
+class TableLockHintTests(unittest.TestCase):
+    def test_update_lock_hint_locks_matching_rows_before_the_query(self):
+        converted = transpile_sql(
+            procedure(
+                "SELECT @n = COUNT(*) FROM dbo.Pagamentos PG WITH (UPDLOCK, HOLDLOCK) "
+                "WHERE PG.PedidoID = @id;",
+                "@id INT, @n INT OUTPUT",
+            )
+        )
+
+        self.assertIn(
+            '    PERFORM 1\n    FROM "dbo"."Pagamentos" AS "PG"\n'
+            '    WHERE "PG"."PedidoID" = "p"."id"\n    FOR UPDATE OF "PG";\n'
+            '    FOR "__locals"."__assignment_row" IN\n',
+            converted,
+        )
+        self.assertNotIn("UPDLOCK", converted)
+
+    def test_lock_applies_only_to_hinted_tables_of_a_join(self):
+        converted = transpile_sql(
+            procedure(
+                "SELECT @n = P.Id FROM dbo.Pedidos P WITH (UPDLOCK) "
+                "INNER JOIN dbo.Clientes C ON C.Id = P.ClienteID;",
+                "@n INT OUTPUT",
+            )
+        )
+
+        self.assertIn('    FOR UPDATE OF "P";\n', converted)
+
+    def test_rejects_unsupported_or_misplaced_lock_hints(self):
+        cases = {
+            "SELECT @n = COUNT(*) FROM dbo.T WITH (NOLOCK);": "Dica de tabela não suportada: NOLOCK",
+            "SELECT @n = COUNT(*) FROM dbo.T WITH (HOLDLOCK);": "UPDLOCK",
+            "SELECT @n = (SELECT COUNT(*) FROM dbo.T WITH (UPDLOCK));": "só é suportada em SELECT de comando",
+            "SELECT @n = T.a FROM dbo.U U LEFT JOIN dbo.T T WITH (UPDLOCK) ON T.id = U.id;": "LEFT JOIN",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@n INT OUTPUT"))
+
+    def test_rejects_lock_hint_in_view(self):
+        with self.assertRaisesRegex(TranspileError, "só é suportada em SELECT de comando"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT T.a FROM dbo.T T WITH (UPDLOCK)")
+
+
 class TranCountTests(unittest.TestCase):
     def test_trancount_outside_try_is_zero(self):
         # The converted routine never opens or commits a transaction (ADR 0008).

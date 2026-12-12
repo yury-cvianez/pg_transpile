@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from dataclasses import dataclass
 
 
@@ -214,6 +215,7 @@ class CommonTableExpression:
 class TableReference:
     name: Identifier
     alias: str | None = None
+    update_lock: bool = False  # WITH (UPDLOCK[, HOLDLOCK]) (ADR 0009)
 
 
 @dataclass(frozen=True)
@@ -518,3 +520,26 @@ def query_expressions(query: SelectStatement) -> tuple[Expression, ...]:
         *query.group_by,
         *(item.expression for item in query.order_by),
     )
+
+
+LOCKING_STATEMENTS = (Query, SelectAssignment, CreateTempTableAs)
+
+
+def locked_tables(select: SelectStatement) -> tuple[TableReference, ...]:
+    """Tables of a statement-level SELECT read WITH (UPDLOCK)."""
+    return tuple(
+        table
+        for table in (select.source, *(join.table for join in select.joins))
+        if table is not None and table.update_lock
+    )
+
+
+def walk(node):
+    """Every syntax-tree node inside ``node``, depth first."""
+    if isinstance(node, tuple):
+        for item in node:
+            yield from walk(item)
+    elif dataclasses.is_dataclass(node) and not isinstance(node, type):
+        yield node
+        for field in dataclasses.fields(node):
+            yield from walk(getattr(node, field.name))

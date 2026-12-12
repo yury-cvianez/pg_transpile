@@ -124,6 +124,7 @@ The parser converts:
   - `CAST`, `CONVERT`, `OBJECT_ID('tempdb..#t')` and `DROP TABLE IF EXISTS #t` (temporary tables only: on a permanent table it would make the table a required Dependência, exactly when it may be missing).
   - `@@TRANCOUNT` outside `TRY`/`CATCH`, which is always 0 because the converted routine runs in the caller's transaction (docs/adr/0008).
   - `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `DISTINCT`, and scalar subqueries (one column, possibly correlated) in expressions.
+  - Table hint `WITH (UPDLOCK[, HOLDLOCK][, ROWLOCK])` on a statement-level `SELECT`, which becomes a `FOR UPDATE` row lock taken just before it; `HOLDLOCK`'s key-range protection is lost (docs/adr/0009).
   - Window functions with `PARTITION BY` and/or `ORDER BY` (no `ROWS`/`RANGE` frame), and column aliases without `AS`.
   - `VARCHAR(MAX)`/`NVARCHAR(MAX)` become `TEXT`; `BINARY`/`VARBINARY` of any length become `BYTEA`.
   - `DATETIME2` and `DATETIME2(7)` become `TIMESTAMP`, dropping the 7th fraction digit (docs/adr/0007).

@@ -13,6 +13,7 @@ _STRUCTURAL_KEYWORDS = {
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
 _DISTINCT_AGGREGATES = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
+_LOCK_HINTS = frozenset({"UPDLOCK", "HOLDLOCK", "ROWLOCK"})
 _SELECT_ITEM_ENDS = frozenset({",", "FROM", "INTO", ";", ")", "END", ""})
 
 
@@ -50,7 +51,29 @@ class Parser:
         self._match(";")
         self._match("GO")
         self._expect_kind(TokenKind.EOF, "Há sintaxe adicional após a definição")
+        self._validate_lock_hints(definition)
         return definition
+
+    def _validate_lock_hints(self, definition: ast.Definition) -> None:
+        """UPDLOCK becomes a FOR UPDATE row lock before a statement-level
+        SELECT of a Procedure; nowhere else has an equivalent (ADR 0009)."""
+        allowed: set[int] = set()
+        if isinstance(definition, ast.ProcedureDefinition):
+            for statement in ast.all_statements(definition.statements):
+                if isinstance(statement, ast.LOCKING_STATEMENTS):
+                    for join in statement.select.joins:
+                        if join.kind == "LEFT" and join.table.update_lock:
+                            self._fail_at(
+                                "UPDLOCK em tabela de LEFT JOIN não é suportado",
+                                join.table.name.position,
+                            )
+                    allowed.update(id(table) for table in ast.locked_tables(statement.select))
+        for node in ast.walk(definition):
+            if isinstance(node, ast.TableReference) and node.update_lock and id(node) not in allowed:
+                self._fail_at(
+                    "Dica de tabela UPDLOCK só é suportada em SELECT de comando de Procedure",
+                    node.name.position,
+                )
 
     def _parse_function(self) -> ast.FunctionDefinition:
         name = self._parse_identifier()
@@ -968,7 +991,26 @@ class Parser:
             alias = self._parse_identifier_part().text
         elif self._current().kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER}:
             alias = self._advance().text
-        return ast.TableReference(name, alias)
+        update_lock = False
+        if self._current().text.upper() == "WITH" and self._peek(1).text == "(":
+            self._advance()
+            self._advance()
+            hints = set()
+            while True:
+                hint = self._advance()
+                if hint.text.upper() not in _LOCK_HINTS:
+                    self._fail(f"Dica de tabela não suportada: {hint.text.upper()}", hint)
+                hints.add(hint.text.upper())
+                if self._match(")"):
+                    break
+                self._expect(",")
+            if "UPDLOCK" not in hints:
+                self._fail_at(
+                    "Dica de tabela só é suportada com UPDLOCK, que vira FOR UPDATE (ADR 0009)",
+                    name.position,
+                )
+            update_lock = True
+        return ast.TableReference(name, alias, update_lock)
 
     def _parse_expression(self, minimum_precedence: int = 1) -> ast.Expression:
         left = self._parse_primary()
