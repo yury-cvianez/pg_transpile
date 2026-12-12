@@ -167,7 +167,7 @@ The parser converts:
 - **Views:** named CTEs, `CASE`, null checks, `IN` lists, `DISTINCT`, aliases, `INNER JOIN`/`LEFT JOIN` and grouping.
 - **Procedures:**
   - Parameter defaults (`@p INT = 0`, constants only; see ADR 0004), `OUTPUT` parameters, local variables, `IF`/`WHILE` blocks and `RETURN;`.
-  - `INSERT`, `UPDATE` (including `UPDATE alias ... FROM ... INNER JOIN` with a CTE) and `DELETE`.
+  - `INSERT` (including `WITH ... INSERT INTO ... SELECT`), `UPDATE` (including `UPDATE alias ... FROM ... INNER JOIN` with a CTE) and `DELETE`.
   - Temporary tables, created with `CREATE TABLE #t` or `SELECT ... INTO #t`.
   - `SELECT @v = ...` assignments, which keep T-SQL semantics: zero rows leave the variables unchanged and the last row wins.
   - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.

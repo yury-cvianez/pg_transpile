@@ -336,6 +336,32 @@ class UpdateFromTests(unittest.TestCase):
             converted,
         )
 
+    def test_converts_insert_select_with_cte(self):
+        converted = transpile_sql(
+            procedure(
+                ";WITH Ranking AS (SELECT ClienteID, RANK() OVER (ORDER BY Valor DESC) AS Posicao "
+                "FROM dbo.F) "
+                "INSERT INTO dbo.R (ClienteID, Posicao) "
+                "SELECT F.ClienteID, R.Posicao FROM dbo.F F INNER JOIN Ranking R ON R.ClienteID = F.ClienteID;"
+            )
+        )
+
+        self.assertIn(
+            '    INSERT INTO "dbo"."R" ("ClienteID", "Posicao")\n'
+            '    WITH "Ranking" AS (\n'
+            '    SELECT "ClienteID", rank() OVER (ORDER BY "Valor" DESC) AS "Posicao"\n'
+            '    FROM "dbo"."F"\n'
+            "    )\n"
+            '    SELECT "F"."ClienteID", "R"."Posicao"\n'
+            '    FROM "dbo"."F" AS "F"\n'
+            '    INNER JOIN "Ranking" AS "R" ON "R"."ClienteID" = "F"."ClienteID";',
+            converted,
+        )
+
+    def test_rejects_cte_before_insert_values(self):
+        with self.assertRaisesRegex(TranspileError, "WITH antes de INSERT exige INSERT ... SELECT"):
+            transpile_sql(procedure("WITH c AS (SELECT 1 AS a) INSERT INTO dbo.T (a) VALUES (1);"))
+
     def test_update_strips_target_qualifier_from_set_columns(self):
         converted = transpile_sql(procedure("UPDATE dbo.T SET T.a = 1;"))
 

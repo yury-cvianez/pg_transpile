@@ -296,8 +296,8 @@ class Parser:
             ctes = self._parse_ctes(allow_order_by=True)
             if self._match("UPDATE"):
                 return self._parse_update(tuple(ctes))
-            if self._current().text.upper() != "SELECT":
-                self._fail("WITH só é suportado antes de SELECT ou UPDATE")
+            if self._current().text.upper() not in {"SELECT", "INSERT"}:
+                self._fail("WITH só é suportado antes de SELECT, INSERT ou UPDATE")
         if self._current().text.upper() == "SELECT":
             into: list[ast.Identifier] = []
             query = self._parse_select(allow_order_by=True, into_targets=into, ctes=ctes)
@@ -311,10 +311,13 @@ class Parser:
             columns = self._parse_identifier_list() if self._current().text == "(" else ()
             values = ()
             query = None
+            if ctes and self._current().text.upper() != "SELECT":
+                self._fail("WITH antes de INSERT exige INSERT ... SELECT")
             if self._match("VALUES"):
                 values = self._parse_expression_list()
             elif self._current().text.upper() in {"SELECT", "WITH"}:
-                query = self._parse_select(allow_order_by=True)
+                # The CTEs of WITH ... INSERT belong to the inserted query.
+                query = self._parse_select(allow_order_by=True, ctes=ctes)
             else:
                 self._fail("Esperado VALUES ou SELECT após INSERT")
             self._expect(";")
