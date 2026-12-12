@@ -943,6 +943,10 @@ def _data_type(data_type: ast.DataType, source: str) -> str:
     if data_type.name == "DATETIME2" and (not data_type.arguments or data_type.arguments[0] > 6):
         # PostgreSQL keeps microseconds: the 7th digit (100 ns) is dropped (ADR 0007).
         return "TIMESTAMP"
+    if data_type.max_length:
+        return "BYTEA" if data_type.name == "VARBINARY" else "TEXT"
+    if data_type.name in {"BINARY", "VARBINARY"}:
+        return "BYTEA"  # BYTEA takes no length
     name = _TYPE_NAMES.get(data_type.name)
     if name is None:
         raise TranspileError(
@@ -991,6 +995,8 @@ def _select(
         variable_renames=variable_renames,
         local_variable_names=local_variable_names,
     )
+    if visible_cte_names:
+        query = _bind_subquery_ctes(query, frozenset(visible_cte_names))
 
     items = []
     use_result_columns = (
@@ -1080,6 +1086,27 @@ def _select(
     return result
 
 
+def _bind_subquery_ctes(node, cte_names: frozenset[str]):
+    """``node`` with each scalar subquery knowing the CTEs it may read.
+
+    Nested subqueries are left alone: rendering their parent binds them.
+    """
+    if isinstance(node, ast.Subquery):
+        return dataclasses.replace(node, outer_ctes=node.outer_ctes | cte_names)
+    if isinstance(node, tuple):
+        items = tuple(_bind_subquery_ctes(item, cte_names) for item in node)
+        return node if all(new is old for new, old in zip(items, node)) else items
+    if not dataclasses.is_dataclass(node) or isinstance(node, type):
+        return node
+    changes = {}
+    for field in dataclasses.fields(node):
+        value = getattr(node, field.name)
+        new_value = _bind_subquery_ctes(value, cte_names)
+        if new_value is not value:
+            changes[field.name] = new_value
+    return dataclasses.replace(node, **changes) if changes else node
+
+
 def _cte_clause(
     ctes: tuple[ast.CommonTableExpression, ...],
     source: str,
@@ -1153,6 +1180,18 @@ def _expression(
 ) -> str:
     if isinstance(expression, ast.Literal):
         return expression.value
+    if isinstance(expression, ast.Subquery):
+        return "(" + _select(
+            expression.select,
+            source,
+            source_schema,
+            target_schema,
+            variable_names=variable_names,
+            variable_qualifier=variable_qualifier,
+            variable_renames=variable_renames,
+            local_variable_names=local_variable_names,
+            cte_names=set(expression.outer_ctes),
+        ) + ")"
     if isinstance(expression, ast.Identifier):
         return _column_reference(expression, source, source_schema, target_schema)
     if isinstance(expression, ast.ParameterReference):
@@ -1326,7 +1365,7 @@ def _expression(
             )
             for argument in expression.arguments
         ]
-        args = ", ".join(rendered_args)
+        args = ("DISTINCT " if expression.distinct else "") + ", ".join(rendered_args)
 
         if len(expression.name.parts) == 1:
             upper = expression.name.parts[0].upper()

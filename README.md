@@ -123,6 +123,8 @@ The parser converts:
   - `@@ROWCOUNT` right after a statement that affects rows, and `SCOPE_IDENTITY()` right after `INSERT ... VALUES`.
   - `CAST`, `CONVERT`, `OBJECT_ID('tempdb..#t')` and `DROP TABLE IF EXISTS #t` (temporary tables only: on a permanent table it would make the table a required Dependência, exactly when it may be missing).
   - `@@TRANCOUNT` outside `TRY`/`CATCH`, which is always 0 because the converted routine runs in the caller's transaction (docs/adr/0008).
+  - `COUNT`/`SUM`/`AVG`/`MIN`/`MAX` with `DISTINCT`, and scalar subqueries (one column, possibly correlated) in expressions.
+  - `VARCHAR(MAX)`/`NVARCHAR(MAX)` become `TEXT`; `BINARY`/`VARBINARY` of any length become `BYTEA`.
   - `DATETIME2` and `DATETIME2(7)` become `TIMESTAMP`, dropping the 7th fraction digit (docs/adr/0007).
   - Date functions `DATEADD`, `DATEDIFF`, `DATEPART`, `DATENAME`, `YEAR`/`MONTH`/`DAY`, `DATEFROMPARTS`, `EOMONTH`, `GETUTCDATE` and `FORMAT` with a date pattern, using the source server's `us_english` and `DATEFIRST 7` (docs/adr/0006).
   - Calls to other Procedures with `EXEC ... OUTPUT`.

@@ -29,6 +29,7 @@ class DataType:
     name: str
     arguments: tuple[int, ...] = ()
     position: int = 0
+    max_length: bool = False  # VARCHAR(MAX), NVARCHAR(MAX), VARBINARY(MAX)
 
 
 @dataclass(frozen=True)
@@ -125,6 +126,7 @@ class FunctionCall:
     arguments: tuple[Expression, ...]
     position: int = 0
     window_order: tuple[OrderByItem, ...] | None = None
+    distinct: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +153,16 @@ class Wildcard:
     qualifier: Identifier | None = None
 
 
+@dataclass(frozen=True)
+class Subquery:
+    """A scalar subquery: one column, at most one row; it may be correlated."""
+
+    select: SelectStatement
+    position: int = 0
+    # CTEs of the enclosing query, bound when it is rendered.
+    outer_ctes: frozenset[str] = frozenset()
+
+
 Expression = (
     Literal
     | Identifier
@@ -167,6 +179,7 @@ Expression = (
     | IsNull
     | CaseExpression
     | Wildcard
+    | Subquery
     | None
 )
 

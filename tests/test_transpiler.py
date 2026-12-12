@@ -1,6 +1,6 @@
 import unittest
 
-from pg_transpile.transpiler import TranspileError, transpile_sql
+from pg_transpile.transpiler import TranspileError, read_source_object, transpile_sql
 
 
 class TranspilerTests(unittest.TestCase):
@@ -372,6 +372,72 @@ END"""
         )
 
         self.assertIn('date_trunc(\'hour\', CAST(CAST("d" AS TIMESTAMP) AS TIMESTAMP))', transpile_sql(source))
+
+    def test_max_length_types_become_unbounded_types(self):
+        converted = transpile_sql(
+            "CREATE FUNCTION dbo.f(@t NVARCHAR(MAX), @b VARBINARY(MAX), @c VARBINARY(16)) "
+            "RETURNS VARCHAR(MAX) AS BEGIN RETURN CAST(@t AS VARCHAR(MAX)); END"
+        )
+
+        self.assertIn('("t" TEXT, "b" BYTEA, "c" BYTEA)\nRETURNS TEXT\n', converted)
+        self.assertIn('CAST("t" AS TEXT)', converted)
+
+    def test_rejects_max_length_on_other_types(self):
+        with self.assertRaisesRegex(TranspileError, "MAX só é suportado"):
+            transpile_sql("CREATE FUNCTION dbo.f(@n DECIMAL(MAX)) RETURNS INT AS BEGIN RETURN 1; END")
+
+    def test_aggregate_with_distinct(self):
+        source = (
+            "CREATE VIEW dbo.v AS SELECT COUNT(DISTINCT P.ClienteID) AS clientes, "
+            "SUM(DISTINCT P.Valor) AS soma FROM dbo.Pedidos P"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn('count(DISTINCT "P"."ClienteID") AS "clientes"', converted)
+        self.assertIn('sum(DISTINCT "P"."Valor") AS "soma"', converted)
+
+    def test_correlated_scalar_subquery_in_select(self):
+        source = (
+            "CREATE VIEW dbo.v AS SELECT P.PedidoID, "
+            "ISNULL((SELECT SUM(I.Valor) FROM dbo.Itens I WHERE I.PedidoID = P.PedidoID), 0) AS total "
+            "FROM dbo.Pedidos P"
+        )
+
+        converted = transpile_sql(source)
+
+        self.assertIn(
+            'coalesce((SELECT sum("I"."Valor")\nFROM "dbo"."Itens" AS "I"\n'
+            'WHERE "I"."PedidoID" = "P"."PedidoID"), 0) AS "total"',
+            converted,
+        )
+        self.assertEqual(
+            {dependency.name for dependency in read_source_object(source).dependencies},
+            {"Pedidos", "Itens"},
+        )
+
+    def test_scalar_subquery_reads_outer_cte_unqualified(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS WITH c AS (SELECT 1 AS a) "
+            "SELECT ISNULL((SELECT MAX(c.a) FROM c), 0) AS m FROM dbo.T T",
+            source_schema="dbo",
+            target_schema="app",
+        )
+
+        self.assertIn('coalesce((SELECT max("c"."a")\nFROM "c"), 0) AS "m"', converted)
+
+    def test_rejects_scalar_subquery_with_several_columns_or_unknown_alias(self):
+        cases = {
+            "SELECT (SELECT 1 AS a, 2 AS b) AS x FROM dbo.T T": "Subconsulta escalar deve retornar uma coluna",
+            "SELECT (SELECT X.a FROM dbo.U U) AS x FROM dbo.T T": "Alias de tabela não declarado: X",
+        }
+        for query, message in cases.items():
+            with self.subTest(query=query), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(f"CREATE VIEW dbo.v AS {query}")
+
+    def test_rejects_distinct_outside_aggregates(self):
+        with self.assertRaisesRegex(TranspileError, "DISTINCT só é suportado em COUNT, SUM, AVG, MIN e MAX"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT UPPER(DISTINCT P.Nome) AS n FROM dbo.Pedidos P")
 
     def test_rejects_cast_to_bit(self):
         # SQL Server maps any non-zero value to 1; a plain cast would keep it.

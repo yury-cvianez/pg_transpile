@@ -12,6 +12,7 @@ _STRUCTURAL_KEYWORDS = {
     "NULL", "ON", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "THEN",
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
+_DISTINCT_AGGREGATES = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
 
 
 class Parser:
@@ -692,7 +693,9 @@ class Parser:
         self,
         query: ast.SelectStatement,
         available_ctes: set[str] | None = None,
+        outer_qualifiers: set[str] | None = None,
     ) -> None:
+        """``outer_qualifiers`` are the tables a correlated subquery may read."""
         known_ctes = set(available_ctes or ())
         for cte in query.ctes:
             cte_name = cte.name.parts[-1].casefold()
@@ -715,6 +718,7 @@ class Parser:
             if table.alias is None:
                 qualifiers.add(".".join(table.name.parts).casefold())
         qualifiers.update(known_ctes)
+        qualifiers.update(outer_qualifiers or ())
 
         expressions = [item.expression for item in query.items]
         expressions.extend(query.group_by)
@@ -742,6 +746,8 @@ class Parser:
             qualifier = ".".join(qualifier_parts).casefold()
             if qualifier not in qualifiers:
                 self._fail(f"Alias de tabela não declarado: {'.'.join(qualifier_parts)}")
+        elif isinstance(expression, ast.Subquery):
+            self._validate_query_qualifiers(expression.select, outer_qualifiers=qualifiers)
         elif isinstance(expression, ast.FunctionCall):
             for argument in expression.arguments:
                 self._validate_expression_qualifiers(argument, qualifiers)
@@ -839,6 +845,11 @@ class Parser:
         self._advance()
         arguments: list[int] = []
         if self._match("("):
+            if self._match("MAX"):
+                if token.text.upper() not in {"VARCHAR", "NVARCHAR", "VARBINARY"}:
+                    self._fail("MAX só é suportado em VARCHAR, NVARCHAR e VARBINARY", self._previous())
+                self._expect(")")
+                return ast.DataType(token.text.upper(), (), token.start, max_length=True)
             while True:
                 number = self._expect_kind(TokenKind.NUMBER, "Esperado tamanho numérico do tipo")
                 if "." in number.text:
@@ -1052,6 +1063,13 @@ class Parser:
             self._advance()
             return ast.Literal(upper)
         if self._match("("):
+            if self._current().text.upper() == "SELECT":
+                subquery_start = self._current()
+                select = self._parse_select()
+                if len(select.items) != 1 or isinstance(select.items[0].expression, ast.Wildcard):
+                    self._fail_at("Subconsulta escalar deve retornar uma coluna", subquery_start.start)
+                self._expect(")")
+                return ast.Subquery(select, subquery_start.start)
             expression = self._parse_expression()
             self._expect(")")
             return expression
@@ -1075,6 +1093,11 @@ class Parser:
             name = ast.Identifier(tuple(parts), token.start)
             if self._match("("):
                 arguments = []
+                distinct = self._match("DISTINCT")
+                if distinct and not (
+                    len(name.parts) == 1 and name.parts[0].upper() in _DISTINCT_AGGREGATES
+                ):
+                    self._fail("DISTINCT só é suportado em COUNT, SUM, AVG, MIN e MAX", self._previous())
                 if not self._match(")"):
                     while True:
                         arguments.append(self._parse_expression())
@@ -1082,7 +1105,10 @@ class Parser:
                             break
                         self._expect(",")
                 window_order = self._parse_window_order() if self._match("OVER") else None
-                return ast.FunctionCall(name, tuple(arguments), token.start, window_order)
+                if distinct and window_order is not None:
+                    # PostgreSQL has no DISTINCT in window aggregates.
+                    self._fail_at("Agregação DISTINCT com OVER não é suportada", token.start)
+                return ast.FunctionCall(name, tuple(arguments), token.start, window_order, distinct)
             return name
         self._fail("Expressão não suportada", token)
 
