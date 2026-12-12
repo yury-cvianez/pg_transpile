@@ -16,7 +16,7 @@ A run goes through these steps, in order:
 8. **Creation.** Each object is created in its own transaction (commit on success, rollback on failure), so one failure does not stop independent objects (docs/adr/0001).
 9. **Report.** Groups objects by kind (`✔` created, `↷` already in the target, `✘` failed), details each failure with its converted SQL when there is one, and ends with the totals. The exit code is `1` when any object failed, `130` when the selection is cancelled (Ctrl+C / EOF).
 
-The tool does not create databases or schemas, does not replace existing objects, and does not run the created routines to compare results.
+The tool does not create databases or schemas, does not replace existing objects, and does not run the created routines to compare results. See [Restrictions and cautions](#restrictions-and-cautions) before migrating.
 
 ## Usage
 
@@ -75,6 +75,46 @@ Migrar mais (view, function, procedure; sair encerra): view
 ```
 
 Typing `view`, `function` or `procedure` (any case; plural also accepted) shows that kind's list again, with the objects re-read from the source, then migrates the selection. Each round opens and closes its own connections, so an idle session holds none. The session ends on `sair`, at end of input (Ctrl+D), or after 20 minutes without a typed line at any prompt (on a POSIX terminal; on Windows and with piped input there is no time limit). The exit code is 1 if any round had a failure, otherwise 0. Ctrl+C during a selection still cancels with code 130.
+
+## Restrictions and cautions
+
+Read this before migrating. A created object means the definition was converted and accepted by PostgreSQL, not that it behaves like the original in every case. The points below are the ones most likely to break an application or change a result.
+
+### What the tool does not migrate
+
+- **Tables, data, indexes, constraints, sequences, triggers, types and permissions.** They must already exist in the target: every referenced table must be there before a View or routine that uses it (step 7 of [How it works](#how-it-works)).
+- **Existing objects are never replaced.** To migrate a fixed or changed object again, drop it in PostgreSQL first. This includes objects created by an older version of this tool with another shape (for example a Procedure that is now migrated as a Function).
+- **No execution or result comparison.** The tool does not run the created routines. Test them against the same data in both databases before switching an application over.
+- **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `DECLARE @x INT = value` (declare, then `SET`), `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
+
+### Callers must change: EXEC no longer works the same way
+
+- **A Procedure that returns rows becomes a Function** (docs/adr/0005). Code that ran `EXEC dbo.usp_Report @a, @b` now has to read it as a Function:
+  - one result set and no `OUTPUT`: `SELECT * FROM "dbo"."usp_Report"(a, b)`;
+  - `OUTPUT` parameters or several result sets: `SELECT * FROM "dbo"."usp_Report"(…)`, which returns the output values and cursor names, then `FETCH ALL FROM "resultado"` (and `"resultado_2"`, …) **in the same transaction**. Close the cursors (`CLOSE "resultado"`) before calling it again in that transaction: their names are fixed, and a second call fails with "cursor already in use".
+- **A Procedure without rows stays a Procedure** and is called with `CALL "dbo"."usp_Cancel"(…)`. Pass `NULL` in the position of each `OUTPUT` parameter; their values come back as the row `CALL` returns.
+- **Inside migrated code**, `EXEC` becomes `CALL`. If the called Procedure became a Function, the caller fails with it as a missing reference: that call has to be rewritten by hand.
+- **Names keep their case and are quoted.** PostgreSQL folds unquoted names to lowercase, so callers must write `"dbo"."usp_Report"` and `"ColumnName"` exactly, with quotes.
+- **Arguments are matched by type.** `BIT` and `TINYINT` parameters become `SMALLINT`, and PostgreSQL does not find the routine for a plain integer: write `0::smallint` (drivers must bind those parameters as `SMALLINT`). Parameters with defaults can be omitted only at the end of the call.
+
+### Transactions and errors
+
+- **A converted routine never commits.** `BEGIN TRANSACTION`/`COMMIT` are removed and the work is committed by the caller's transaction (docs/adr/0002). With autocommit each call is its own transaction; without it, the caller must `COMMIT`. Work that SQL Server had already committed before a later error is rolled back as a whole in PostgreSQL.
+- **Guards against an outer transaction disappear.** `@@TRANCOUNT` outside `TRY`/`CATCH` is always 0 (docs/adr/0008), so `IF @@TRANCOUNT > 0 THROW …` never fires.
+- **Errors change shape.** `THROW 50001, 'msg', 1` raises SQLSTATE `50001` with the same message; an application that read the SQL Server error number has to read the SQLSTATE. Numbers that do not fit a SQLSTATE are rejected. `ERROR_MESSAGE()` becomes PostgreSQL's message for errors the database itself raises, so its text differs from SQL Server's.
+
+### Results that can differ
+
+- **Text comparison is case-sensitive.** SQL Server databases usually use a case-insensitive collation (`…_CI_AS`, or `…_CI_AI`, which also ignores accents); PostgreSQL's default collation distinguishes both, so `WHERE Status = 'cancelado'` stops matching `'CANCELADO'`. Comparisons with `VARCHAR` also stop ignoring trailing spaces (`'a' = 'a '` is true in SQL Server, false in PostgreSQL). Check filters, joins and `GROUP BY` on text columns.
+- **Current time.** `GETDATE()`/`SYSDATETIME()` become `now()`, which is the start of the current transaction (it does not advance inside it) in the session's `TimeZone`, not the server's local clock. Set `TimeZone` for the application if the values must match.
+- **Dates.** The date functions assume the source's `us_english` and `DATEFIRST 7` (docs/adr/0006). `DATEADD` on a `DATE` returns a `TIMESTAMP`. `DATETIME2(7)` keeps 6 fraction digits (docs/adr/0007).
+- **Text from other types.** `CONCAT` and implicit conversions write dates and numbers in PostgreSQL's format (ISO dates), not SQL Server's default style. `CONVERT` with a style keeps SQL Server's format.
+- **Types.** `NVARCHAR` becomes `VARCHAR` (the target database should use `UTF8`), `MONEY` becomes `NUMERIC`, `VARCHAR(MAX)` becomes `TEXT`, `VARBINARY` becomes `BYTEA`.
+- **Locks.** `WITH (UPDLOCK, HOLDLOCK)` locks the rows read until the end of the caller's transaction, but no longer prevents inserts of new matching rows; outside a transaction the lock is held longer than in SQL Server (docs/adr/0009).
+
+### Permissions
+
+The created routines run with the **caller's** privileges (PostgreSQL's default, `SECURITY INVOKER`). SQL Server's ownership chaining, where permission to `EXEC` a Procedure is enough to touch its tables, does not exist: grant the callers access to the tables, or review the routine and make it `SECURITY DEFINER` by hand. PostgreSQL also grants `EXECUTE` on new Functions and Procedures to `PUBLIC`; revoke it where that matters.
 
 ## Architecture
 
