@@ -44,9 +44,9 @@ e infraestrutura. Você presta atenção aos detalhes, preza pela organização 
 
 - Stack: Python; dependências declaradas em `requirements.txt` (`mssql-python`, `psycopg2-binary`).
 - Instalar: `python -m pip install -r requirements.txt`.
-- Testes: não há suíte ou comando de testes configurado no repositório.
+- Testes: `python -m unittest` (unittest da biblioteca padrão, em `tests/`). Um arquivo: `python -m unittest tests.test_dependency_migration`.
 - Lint / tipos: não há ferramenta ou comando configurado no repositório.
-- Build / rodar: não há comando de build nem ponto de entrada da aplicação documentado.
+- Rodar: `python -m pg_transpile --credentials <arquivo.json>` (formato do arquivo no `README.md`; `credentials.json` fica fora do git). Não há build.
 
 ## Documentos de referência
 
