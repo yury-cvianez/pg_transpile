@@ -1372,9 +1372,9 @@ def _expression(
             )
             rendered = f"{function_name}({args})"
         if expression.window_order is not None:
-            ordering = ", ".join(
-                _expression(
-                    item.expression,
+            def render(part: ast.Expression) -> str:
+                return _expression(
+                    part,
                     source,
                     variable_names=variable_names,
                     source_schema=source_schema,
@@ -1382,10 +1382,17 @@ def _expression(
                     variable_qualifier=variable_qualifier,
                     variable_renames=variable_renames,
                     local_variable_names=local_variable_names,
-                ) + (f" {item.direction}" if item.direction else "")
-                for item in expression.window_order
-            )
-            rendered += f" OVER (ORDER BY {ordering})"
+                )
+
+            window = []
+            if expression.window_partition:
+                window.append("PARTITION BY " + ", ".join(map(render, expression.window_partition)))
+            if expression.window_order:
+                window.append("ORDER BY " + ", ".join(
+                    render(item.expression) + (f" {item.direction}" if item.direction else "")
+                    for item in expression.window_order
+                ))
+            rendered += f" OVER ({' '.join(window)})"
         return rendered
     raise TranspileError(f"Expressão não suportada: {type(expression).__name__}", source, 0)
 
@@ -1541,13 +1548,17 @@ def _infer_procedure_result_columns(
                 collect_tables(statement.else_statements)
 
     collect_tables(definition.statements)
-    source_name = (
-        query.source.name.parts[-1].lstrip("#").casefold()
-        if query.source is not None
-        else None
-    )
-    source_columns = temporary_tables.get(source_name or "", ())
-    columns_by_name = {column.name.parts[-1].casefold(): column for column in source_columns}
+
+    def temporary_columns(select: ast.SelectStatement) -> tuple[ast.ColumnDefinition, ...]:
+        if select.source is None:
+            return ()
+        return temporary_tables.get(select.source.name.parts[-1].lstrip("#").casefold(), ())
+
+    def columns_of(select: ast.SelectStatement) -> dict[str, ast.ColumnDefinition]:
+        return {column.name.parts[-1].casefold(): column for column in temporary_columns(select)}
+
+    source_columns = temporary_columns(query)
+    columns_by_name = columns_of(query)
     variable_types = {
         variable.name.casefold(): variable.data_type
         for variable in (*definition.parameters, *definition.declarations)
@@ -1580,7 +1591,7 @@ def _infer_procedure_result_columns(
             else:
                 name = f"column_{len(result) + 1}"
             type_name = _infer_result_expression_type(
-                expression, columns_by_name, variable_types, source
+                expression, columns_by_name, variable_types, source, columns_of
             )
             if name.casefold() in {column_name.casefold() for column_name, _ in result}:
                 raise TranspileError(f"Coluna de resultado duplicada: {name}", source, 0)
@@ -1595,7 +1606,10 @@ def _infer_result_expression_type(
     columns: dict[str, ast.ColumnDefinition],
     variables: dict[str, ast.DataType],
     source: str,
+    columns_of=None,
 ) -> str:
+    """Type of a result expression; ``columns_of(select)`` gives the columns a
+    scalar subquery reads, so it is typed from its own table."""
     if isinstance(expression, ast.Identifier):
         column = columns.get(expression.parts[-1].casefold())
         if column is None:
@@ -1621,7 +1635,7 @@ def _infer_result_expression_type(
         if is_date_function(expression.name):
             return date_function_type(
                 expression,
-                lambda argument: _infer_result_expression_type(argument, columns, variables, source),
+                lambda argument: _infer_result_expression_type(argument, columns, variables, source, columns_of),
             )
         if name == "ROW_NUMBER":
             return "BIGINT"
@@ -1629,21 +1643,29 @@ def _infer_result_expression_type(
             return "INTEGER"
         if name in {"SUM", "AVG", "MIN", "MAX", "ABS", "ROUND", "COALESCE", "ISNULL"} and expression.arguments:
             return _infer_result_expression_type(
-                expression.arguments[0], columns, variables, source
+                expression.arguments[0], columns, variables, source, columns_of
             )
     if isinstance(expression, (ast.BetweenExpression, ast.IsNull, ast.InExpression)):
         return "SMALLINT"
     if isinstance(expression, ast.BinaryExpression):
         if expression.operator in {"=", "<>", "!=", "<", ">", "<=", ">=", "AND", "OR"}:
             return "SMALLINT"
-        return _infer_result_expression_type(expression.left, columns, variables, source)
+        return _infer_result_expression_type(expression.left, columns, variables, source, columns_of)
     if isinstance(expression, ast.UnaryExpression):
         return "SMALLINT" if expression.operator == "NOT" else _infer_result_expression_type(
-            expression.operand, columns, variables, source
+            expression.operand, columns, variables, source, columns_of
+        )
+    if isinstance(expression, ast.Subquery) and columns_of is not None:
+        return _infer_result_expression_type(
+            expression.select.items[0].expression,
+            columns_of(expression.select),
+            variables,
+            source,
+            columns_of,
         )
     if isinstance(expression, ast.CaseExpression) and expression.branches:
         return _infer_result_expression_type(
-            expression.branches[0][1], columns, variables, source
+            expression.branches[0][1], columns, variables, source, columns_of
         )
     raise TranspileError(
         f"Não é possível inferir o tipo da expressão de resultado {type(expression).__name__}",

@@ -125,8 +125,9 @@ class FunctionCall:
     name: Identifier
     arguments: tuple[Expression, ...]
     position: int = 0
-    window_order: tuple[OrderByItem, ...] | None = None
+    window_order: tuple[OrderByItem, ...] | None = None  # None: no OVER
     distinct: bool = False
+    window_partition: tuple[Expression, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -492,6 +493,7 @@ def child_expressions(expression: Expression) -> tuple[Expression, ...]:
     if isinstance(expression, FunctionCall):
         return (
             *expression.arguments,
+            *expression.window_partition,
             *(item.expression for item in expression.window_order or ()),
         )
     if isinstance(expression, Cast):

@@ -731,9 +731,10 @@ class Parser:
         elif isinstance(expression, ast.FunctionCall):
             for argument in expression.arguments:
                 self._validate_expression_qualifiers(argument, qualifiers)
-            if expression.window_order is not None:
-                for item in expression.window_order:
-                    self._validate_expression_qualifiers(item.expression, qualifiers)
+            for part in expression.window_partition:
+                self._validate_expression_qualifiers(part, qualifiers)
+            for item in expression.window_order or ():
+                self._validate_expression_qualifiers(item.expression, qualifiers)
         elif isinstance(expression, ast.BetweenExpression):
             self._validate_expression_qualifiers(expression.expression, qualifiers)
             self._validate_expression_qualifiers(expression.lower, qualifiers)
@@ -867,6 +868,9 @@ class Parser:
             alias = None
             if self._match("AS"):
                 alias = self._parse_identifier_part().text
+            elif self._current().kind in {TokenKind.IDENTIFIER, TokenKind.QUOTED_IDENTIFIER}:
+                # Alias without AS, as in the FROM clause: never a keyword.
+                alias = self._advance().text
             items.append(ast.SelectItem(expression, alias))
             if not self._match(","):
                 break
@@ -1089,13 +1093,18 @@ class Parser:
                         if self._match(")"):
                             break
                         self._expect(",")
-                window_order = self._parse_window_order() if self._match("OVER") else None
+                window_partition: tuple[ast.Expression, ...] = ()
+                window_order = None
+                if self._match("OVER"):
+                    window_partition, window_order = self._parse_window()
                 if distinct and any(isinstance(argument, ast.Wildcard) for argument in arguments):
                     self._fail_at("DISTINCT exige uma expressão, não *", token.start)
                 if distinct and window_order is not None:
                     # PostgreSQL has no DISTINCT in window aggregates.
                     self._fail_at("Agregação DISTINCT com OVER não é suportada", token.start)
-                return ast.FunctionCall(name, tuple(arguments), token.start, window_order, distinct)
+                return ast.FunctionCall(
+                    name, tuple(arguments), token.start, window_order, distinct, window_partition
+                )
             return name
         self._fail("Expressão não suportada", token)
 
@@ -1138,11 +1147,22 @@ class Parser:
             )
         return ast.ScopeIdentity(preceding.table, token.start)
 
-    def _parse_window_order(self) -> tuple[ast.OrderByItem, ...]:
+    def _parse_window(
+        self,
+    ) -> tuple[tuple[ast.Expression, ...], tuple[ast.OrderByItem, ...]]:
+        """OVER ([PARTITION BY ...] [ORDER BY ...]); frames are not supported."""
         self._expect("(")
-        self._expect("ORDER")
-        self._expect("BY")
+        partition = []
+        if self._match("PARTITION"):
+            self._expect("BY")
+            partition.append(self._parse_expression())
+            while self._match(","):
+                partition.append(self._parse_expression())
         items = []
+        if not self._match("ORDER"):
+            self._expect(")")
+            return tuple(partition), ()
+        self._expect("BY")
         while True:
             expression = self._parse_expression()
             direction = None
@@ -1154,7 +1174,7 @@ class Parser:
             if not self._match(","):
                 break
         self._expect(")")
-        return tuple(items)
+        return tuple(partition), tuple(items)
 
     def _parse_case_expression(self) -> ast.CaseExpression:
         self._expect("CASE")

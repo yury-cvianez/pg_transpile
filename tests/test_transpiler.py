@@ -386,6 +386,42 @@ END"""
         with self.assertRaisesRegex(TranspileError, "MAX só é suportado"):
             transpile_sql("CREATE FUNCTION dbo.f(@n DECIMAL(MAX)) RETURNS INT AS BEGIN RETURN 1; END")
 
+    def test_column_alias_without_as(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT VC.IdCliente ClienteID, VC.Nome [NomeCliente] "
+            "FROM dbo.Clientes VC"
+        )
+
+        self.assertIn('SELECT "VC"."IdCliente" AS "ClienteID", "VC"."Nome" AS "NomeCliente"', converted)
+
+    def test_window_with_partition(self):
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT "
+            "LAG(P.Data) OVER (PARTITION BY P.ClienteID ORDER BY P.Data) AS anterior, "
+            "SUM(P.Valor) OVER (PARTITION BY P.ClienteID, P.Status) AS total_cliente, "
+            "COUNT(*) OVER () AS total "
+            "FROM dbo.Pedidos P"
+        )
+
+        self.assertIn(
+            'lag("P"."Data") OVER (PARTITION BY "P"."ClienteID" ORDER BY "P"."Data") AS "anterior"',
+            converted,
+        )
+        self.assertIn(
+            'sum("P"."Valor") OVER (PARTITION BY "P"."ClienteID", "P"."Status") AS "total_cliente"',
+            converted,
+        )
+        self.assertIn('count(*) OVER () AS "total"', converted)
+
+    def test_rejects_window_frame_and_unknown_partition_alias(self):
+        cases = {
+            "SUM(P.Valor) OVER (ORDER BY P.Data ROWS BETWEEN 1 PRECEDING AND CURRENT ROW)": "Esperado \\)",
+            "SUM(P.Valor) OVER (PARTITION BY X.ClienteID)": "Alias de tabela não declarado: X",
+        }
+        for item, message in cases.items():
+            with self.subTest(item=item), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(f"CREATE VIEW dbo.v AS SELECT {item} AS v FROM dbo.Pedidos P")
+
     def test_aggregate_with_distinct(self):
         source = (
             "CREATE VIEW dbo.v AS SELECT COUNT(DISTINCT P.ClienteID) AS clientes, "
@@ -425,6 +461,15 @@ END"""
         )
 
         self.assertIn('coalesce((SELECT max("c"."a")\nFROM "c"), 0) AS "m"', converted)
+
+    def test_result_column_from_subquery_infers_from_its_own_temp_table(self):
+        converted = transpile_sql(
+            "CREATE PROCEDURE dbo.p AS BEGIN "
+            "CREATE TABLE #a (x INT); CREATE TABLE #b (x VARCHAR(10)); "
+            "SELECT A.x, (SELECT MAX(B.x) FROM #b B) AS maior, (SELECT COUNT(*) FROM #b) AS n FROM #a A; END"
+        )
+
+        self.assertIn('RETURNS TABLE ("x" INTEGER, "maior" VARCHAR(10), "n" INTEGER)', converted)
 
     def test_rejects_scalar_subquery_with_several_columns_or_unknown_alias(self):
         cases = {
