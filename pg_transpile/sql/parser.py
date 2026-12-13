@@ -1036,6 +1036,8 @@ class Parser:
                 expressions.append(self._parse_expression())
             group_by = tuple(expressions)
         if set_operation_branch:
+            if top is not None and top.with_ties:
+                self._fail("TOP WITH TIES exige ORDER BY")
             return ast.SelectStatement(
                 tuple(items), source, tuple(joins), predicate, group_by, distinct=distinct, top=top
             )
@@ -1072,7 +1074,8 @@ class Parser:
                 if not self._match(","):
                     break
             order_by = tuple(ordering)
-        if top is not None and top.with_ties and not order_by:
+        if top is not None and top.with_ties and (not order_by or set_operations):
+            # After UNION the ORDER BY is the whole result's, not this branch's.
             self._fail("TOP WITH TIES exige ORDER BY")
         return ast.SelectStatement(
             tuple(items),

@@ -1115,7 +1115,7 @@ class SetOperationTests(unittest.TestCase):
 
         converted = transpile_sql(procedure.format(type="INT"))
         self.assertIn('RETURNS TABLE ("x" INTEGER)', converted)
-        with self.assertRaisesRegex(TranspileError, "ramos do UNION"):
+        with self.assertRaisesRegex(TranspileError, "ramos de UNION"):
             transpile_sql(procedure.format(type="VARCHAR(10)"))
 
     def test_rejects_set_operation_in_assignment_and_unknown_branch_alias(self):
@@ -1127,6 +1127,11 @@ class SetOperationTests(unittest.TestCase):
             # Rejected by SQL Server too: the ORDER BY is the whole result's.
             "CREATE VIEW dbo.v AS SELECT TOP 3 a FROM dbo.T UNION SELECT a FROM dbo.U ORDER BY a":
                 "ORDER BY sem TOP",
+            "CREATE VIEW dbo.v AS SELECT a FROM dbo.T UNION SELECT TOP 1 WITH TIES a FROM dbo.U":
+                "WITH TIES exige ORDER BY",
+            "CREATE PROCEDURE dbo.p @n INT OUTPUT AS BEGIN "
+            "SELECT TOP 1 WITH TIES a FROM dbo.T UNION SELECT a FROM dbo.U ORDER BY a; END":
+                "WITH TIES exige ORDER BY",
         }
         for source, message in cases.items():
             with self.subTest(source=source), self.assertRaisesRegex(TranspileError, message):

@@ -335,7 +335,7 @@ def _procedure_as_function(
                 # from one branch would truncate another branch's values.
                 if _infer_procedure_result_columns(definition, operation.query, source) != columns:
                     raise TranspileError(
-                        "Os ramos do UNION têm tipos de resultado diferentes; "
+                        "Os ramos de UNION, EXCEPT ou INTERSECT têm tipos de resultado diferentes; "
                         "são necessários os metadados SQL Server",
                         source,
                         0,

@@ -8,7 +8,11 @@ Cada coluna do `SELECT` final recebe `CAST` para o tipo do catálogo, como no re
 
 Uma tabela, um alias ou uma CTE com o nome da Function é rejeitado: `"Nome"."param"` passaria a ler uma coluna em vez do parâmetro, em silêncio.
 
-Function de tabela com várias instruções (`RETURNS @t TABLE (…)`) continua rejeitada. Com `UNION`, `EXCEPT` ou `INTERSECT`, cada ramo recebe o `CAST` para os tipos do catálogo, porque o tipo de uma união no SQL Server é o tipo de maior precedência entre os ramos, e o primeiro ramo sozinho poderia ser mais estreito.
+Function de tabela com várias instruções (`RETURNS @t TABLE (…)`) continua rejeitada. Corpo com `TOP`, `UNION` ou `ORDER BY` também era rejeitado.
+
+### TOP, ORDER BY e operações de conjunto
+
+Atualização de 2026-12-12, que substitui a rejeição de `TOP`, `UNION` e `ORDER BY` acima (ADR 0011). Com `UNION`, `EXCEPT` ou `INTERSECT`, cada ramo recebe o `CAST` para os tipos do catálogo, porque o tipo de uma união no SQL Server é o tipo de maior precedência entre os ramos, e o primeiro ramo sozinho poderia ser mais estreito.
 
 ## Consequências
 
