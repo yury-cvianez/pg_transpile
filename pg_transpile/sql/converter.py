@@ -1388,6 +1388,10 @@ def _expression(
         if data_type.name in {"CHAR", "NCHAR", "VARCHAR", "NVARCHAR"} and not data_type.arguments:
             # CAST/CONVERT default length in SQL Server is 30, not 1.
             data_type = dataclasses.replace(data_type, arguments=(30,))
+        if data_type.name == "BIT":
+            # SQL Server maps any non-zero value to 1 and keeps NULL; the
+            # comparison evaluates the operand once.
+            operand = f"CAST(({operand}) <> 0 AS INTEGER)"
         if data_type.name in {"TINYINT", "SMALLINT", "INT", "INTEGER", "BIGINT"}:
             # SQL Server truncates toward zero; PostgreSQL would round. NUMERIC
             # keeps text and large integers exact (trunc has no text version).

@@ -635,10 +635,23 @@ RETURN
         with self.assertRaisesRegex(TranspileError, "DISTINCT só é suportado em COUNT, SUM, AVG, MIN e MAX"):
             transpile_sql("CREATE VIEW dbo.v AS SELECT UPPER(DISTINCT P.Nome) AS n FROM dbo.Pedidos P")
 
-    def test_rejects_cast_to_bit(self):
-        # SQL Server maps any non-zero value to 1; a plain cast would keep it.
-        with self.assertRaisesRegex(TranspileError, "CAST para BIT"):
-            transpile_sql("CREATE FUNCTION dbo.f(@n INT) RETURNS BIT AS BEGIN RETURN CAST(@n AS BIT); END")
+    def test_cast_to_bit_maps_non_zero_to_one(self):
+        # SQL Server maps any non-zero value to 1 and keeps NULL; a plain cast
+        # to SMALLINT would keep the value.
+        converted = transpile_sql(
+            "CREATE VIEW dbo.v AS SELECT CAST(CASE WHEN a > 1 THEN 2 ELSE 0 END AS BIT) AS b, "
+            "CAST(NULL AS BIT) AS n FROM dbo.T"
+        )
+
+        self.assertIn(
+            'CAST(CAST((CASE WHEN "a" > 1 THEN 2 ELSE 0 END) <> 0 AS INTEGER) AS SMALLINT) AS "b"', converted
+        )
+        self.assertIn('CAST(CAST((NULL) <> 0 AS INTEGER) AS SMALLINT) AS "n"', converted)
+
+    def test_rejects_cast_of_text_literal_to_bit(self):
+        # SQL Server reads 'TRUE' and 'FALSE'; PostgreSQL would fail comparing them to 0.
+        with self.assertRaisesRegex(TranspileError, "CAST de texto para BIT"):
+            transpile_sql("CREATE VIEW dbo.v AS SELECT CAST('TRUE' AS BIT) AS b")
 
     def test_converts_view_with_basic_select(self):
         source = """CREATE VIEW dbo.ActiveCustomers

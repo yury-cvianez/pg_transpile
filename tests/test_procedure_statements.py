@@ -713,9 +713,15 @@ class ReviewRegressionTests(unittest.TestCase):
 
         self.assertIn('"p"."s" := CAST("p"."n" AS VARCHAR(30));', converted)
 
-    def test_rejects_convert_to_bit(self):
-        with self.assertRaisesRegex(TranspileError, "CONVERT para BIT"):
-            transpile_sql(procedure("SET @b = CONVERT(BIT, @n);", "@n INT, @b BIT OUTPUT"))
+    def test_convert_to_bit_maps_non_zero_to_one(self):
+        converted = transpile_sql(procedure("SET @b = CONVERT(BIT, @n);", "@n INT, @b BIT OUTPUT"))
+
+        self.assertIn('"p"."b" := CAST(CAST(("p"."n") <> 0 AS INTEGER) AS SMALLINT);', converted)
+
+    def test_rejects_convert_of_text_variable_to_bit(self):
+        # PL/pgSQL would only fail on varchar <> 0 when the routine runs.
+        with self.assertRaisesRegex(TranspileError, "CONVERT de texto para BIT"):
+            transpile_sql(procedure("SET @b = CONVERT(BIT, @s);", "@s VARCHAR(5), @b BIT OUTPUT"))
 
     def test_rejects_dynamic_sql_and_default_exec_arguments(self):
         cases = {

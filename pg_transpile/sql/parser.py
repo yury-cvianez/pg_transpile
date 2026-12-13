@@ -12,6 +12,7 @@ _STRUCTURAL_KEYWORDS = {
     "NULL", "ON", "OR", "PROCEDURE", "RETURN", "RETURNS", "SELECT", "SET", "THEN",
     "UPDATE", "VALUES", "VIEW", "WHEN", "WHERE",
 }
+_TEXT_TYPES = frozenset({"VARCHAR", "NVARCHAR", "CHAR", "NCHAR"})
 _DISTINCT_AGGREGATES = frozenset({"COUNT", "SUM", "AVG", "MIN", "MAX"})
 _LOCK_HINTS = frozenset({"UPDLOCK", "HOLDLOCK", "ROWLOCK"})
 _SELECT_ITEM_ENDS = frozenset({",", "FROM", "INTO", ";", ")", "END", ""})
@@ -1366,16 +1367,14 @@ class Parser:
         self._advance()
         self._expect("(")
         data_type = self._parse_data_type()
-        if data_type.name == "BIT":
-            # SQL Server maps any non-zero value to 1; a plain cast would keep it.
-            self._fail_at("CONVERT para BIT não é suportado", data_type.position)
         self._expect(",")
         expression = self._parse_expression()
+        self._reject_text_to_bit(expression, data_type, "CONVERT")
         if not self._match(","):
             self._expect(")")
             return ast.Cast(expression, data_type)
         style = self._expect_kind(TokenKind.NUMBER, "Estilo de CONVERT deve ser um número")
-        if data_type.name not in {"VARCHAR", "NVARCHAR", "CHAR", "NCHAR"}:
+        if data_type.name not in _TEXT_TYPES:
             self._fail_at("CONVERT com estilo só é suportado para texto", data_type.position)
         source_type = self._known_type(expression)
         if source_type is None:
@@ -1401,11 +1400,21 @@ class Parser:
         expression = self._parse_expression()
         self._expect("AS")
         data_type = self._parse_data_type()
-        if data_type.name == "BIT":
-            # SQL Server maps any non-zero value to 1; a plain cast would keep it.
-            self._fail_at("CAST para BIT não é suportado", data_type.position)
+        self._reject_text_to_bit(expression, data_type, "CAST")
         self._expect(")")
         return ast.Cast(expression, data_type)
+
+    def _reject_text_to_bit(self, expression: ast.Expression, data_type: ast.DataType, keyword: str) -> None:
+        """Conversion to BIT compares with 0 (converter); SQL Server also reads
+        'TRUE' and 'FALSE', which PostgreSQL would fail to compare. Only text
+        the parser can see is caught: a literal, variable, parameter or CAST."""
+        if data_type.name != "BIT":
+            return
+        known_type = self._known_type(expression)
+        if (isinstance(expression, ast.Literal) and expression.value.startswith("'")) or (
+            known_type is not None and known_type.name in _TEXT_TYPES
+        ):
+            self._fail_at(f"{keyword} de texto para BIT não é suportado", data_type.position)
 
     def _parse_scope_identity(self) -> ast.ScopeIdentity:
         token = self._advance()
