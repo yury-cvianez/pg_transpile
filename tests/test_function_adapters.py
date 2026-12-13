@@ -161,38 +161,41 @@ class CatalogAdapterTests(unittest.TestCase):
         with self.assertRaisesRegex(MigrationError, "bloqueado por uma transação aberta"):
             _locked_source().get_result_columns(ObjectKind.PROCEDURE, "ReadValue")
 
-    def test_postgres_checks_function_in_configured_schema(self):
-        cursor = FakeCursor(row=(True,))
-        target = PostgresTarget(
-            FakeConnection(cursor),
-            TargetCredentials("host", 5432, "database", "app", "writer", "secret"),
-        )
+    def test_postgres_finds_function_and_view_by_name_in_configured_schema(self):
+        credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
+        for kind, fragment, parameters in (
+            (ObjectKind.FUNCTION, "proc.prokind = %s", ("app", "Calculate", "f")),
+            (ObjectKind.VIEW, "relation.relkind = 'v'", ("app", "Calculate")),
+        ):
+            with self.subTest(kind=kind):
+                cursor = FakeCursor(row=(True,))
+                target = PostgresTarget(FakeConnection(cursor), credentials)
 
-        self.assertTrue(target.function_exists("Calculate"))
-        self.assertIn("pg_catalog.pg_proc", cursor.query)
-        self.assertEqual(cursor.parameters, ("app", "Calculate"))
-        self.assertTrue(cursor.closed)
+                self.assertIs(target.existing_kind(kind, "Calculate"), kind)
+                self.assertIn(fragment, cursor.query)
+                self.assertEqual(cursor.parameters, parameters)
+                self.assertTrue(cursor.closed)
 
-    def test_postgres_checks_function_signature_for_migrated_procedures(self):
-        cursor = FakeCursor(row=(True,))
-        target = PostgresTarget(
-            FakeConnection(cursor),
-            TargetCredentials("host", 5432, "database", "app", "writer", "secret"),
-        )
+    def test_postgres_finds_routine_of_either_kind_by_signature(self):
+        # Function and Procedure share pg_proc's (name, argument types) key.
+        credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
+        for row, expected in ((("p",), ObjectKind.PROCEDURE), (("f",), ObjectKind.FUNCTION), (None, None)):
+            with self.subTest(row=row):
+                cursor = FakeCursor(row=row)
+                target = PostgresTarget(FakeConnection(cursor), credentials)
 
-        self.assertTrue(target.function_exists("ReadValue", ("INTEGER",)))
-
-        self.assertIn("proc.prokind = 'f'", cursor.query)
-        self.assertIn("proc.proargtypes::text", cursor.query)
-        self.assertEqual(cursor.parameters, ("app", "ReadValue", 1, ["INTEGER"]))
-        self.assertTrue(cursor.closed)
+                self.assertIs(target.existing_kind(ObjectKind.FUNCTION, "ReadValue", ("INTEGER",)), expected)
+                self.assertNotIn("proc.prokind =", cursor.query)
+                self.assertIn("proc.proargtypes::text", cursor.query)
+                self.assertEqual(cursor.parameters, ("app", "ReadValue", 1, ["INTEGER"]))
+                self.assertTrue(cursor.closed)
 
     def test_postgres_checks_dependency_by_kind_in_its_own_schema(self):
         credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
-        for kind, fragment in (
-            (DependencyKind.RELATION, "relation.relkind IN ('r', 'p', 'v', 'm', 'f')"),
-            (DependencyKind.FUNCTION, "proc.prokind = 'f'"),
-            (DependencyKind.PROCEDURE, "proc.prokind = 'p'"),
+        for kind, fragment, parameters in (
+            (DependencyKind.RELATION, "relation.relkind IN ('r', 'p', 'v', 'm', 'f')", ("sales", "Orders")),
+            (DependencyKind.FUNCTION, "proc.prokind = %s", ("sales", "Orders", "f")),
+            (DependencyKind.PROCEDURE, "proc.prokind = %s", ("sales", "Orders", "p")),
         ):
             with self.subTest(kind=kind):
                 cursor = FakeCursor(row=(False,))
@@ -200,33 +203,10 @@ class CatalogAdapterTests(unittest.TestCase):
 
                 self.assertFalse(target.dependency_exists(kind, "sales", "Orders"))
                 self.assertIn(fragment, cursor.query)
-                self.assertEqual(cursor.parameters, ("sales", "Orders"))
+                self.assertEqual(cursor.parameters, parameters)
                 self.assertTrue(cursor.closed)
 
-    def test_postgres_checks_view_and_procedure_in_configured_schema(self):
-        view_cursor = FakeCursor(row=(True,))
-        procedure_cursor = FakeCursor(row=(True,))
-        credentials = TargetCredentials("host", 5432, "database", "app", "writer", "secret")
-        target = PostgresTarget(FakeConnection(view_cursor), credentials)
-
-        self.assertTrue(target.view_exists("Active"))
-        self.assertIn("pg_catalog.pg_class", view_cursor.query)
-        self.assertIn("relation.relkind = 'v'", view_cursor.query)
-        self.assertEqual(view_cursor.parameters, ("app", "Active"))
-
-        target = PostgresTarget(FakeConnection(procedure_cursor), credentials)
-        self.assertTrue(target.procedure_exists("Refresh", ("INTEGER",)))
-        self.assertIn("pg_catalog.pg_proc", procedure_cursor.query)
-        self.assertIn("proc.prokind = 'p'", procedure_cursor.query)
-        self.assertIn("proc.proargtypes::text", procedure_cursor.query)
-        self.assertEqual(
-            procedure_cursor.parameters,
-            ("app", "Refresh", 1, ["INTEGER"]),
-        )
-        self.assertTrue(view_cursor.closed)
-        self.assertTrue(procedure_cursor.closed)
-
-    def test_postgres_commits_each_created_function(self):
+    def test_postgres_commits_each_created_object(self):
         cursor = FakeCursor()
         connection = FakeConnection(cursor)
         target = PostgresTarget(
@@ -234,37 +214,14 @@ class CatalogAdapterTests(unittest.TestCase):
             TargetCredentials("host", 5432, "database", "app", "writer", "secret"),
         )
 
-        target.create_function('CREATE FUNCTION "app"."Calculate"() RETURNS INT')
+        target.create('CREATE FUNCTION "app"."Calculate"() RETURNS INT')
 
         self.assertEqual(cursor.query, 'CREATE FUNCTION "app"."Calculate"() RETURNS INT')
         self.assertEqual(connection.commits, 1)
         self.assertEqual(connection.rollbacks, 0)
         self.assertTrue(cursor.closed)
 
-    def test_postgres_commits_each_created_view_and_procedure(self):
-        view_cursor = FakeCursor()
-        procedure_cursor = FakeCursor()
-        view_connection = FakeConnection(view_cursor)
-        procedure_connection = FakeConnection(procedure_cursor)
-        target_credentials = TargetCredentials(
-            "host", 5432, "database", "app", "writer", "secret"
-        )
-
-        PostgresTarget(view_connection, target_credentials).create_view("CREATE VIEW app.v AS SELECT 1")
-        PostgresTarget(procedure_connection, target_credentials).create_procedure(
-            "CREATE PROCEDURE app.p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$"
-        )
-
-        self.assertEqual(view_cursor.query, "CREATE VIEW app.v AS SELECT 1")
-        self.assertEqual(procedure_cursor.query, "CREATE PROCEDURE app.p() LANGUAGE plpgsql AS $$ BEGIN NULL; END $$")
-        self.assertEqual(view_connection.commits, 1)
-        self.assertEqual(procedure_connection.commits, 1)
-        self.assertEqual(view_connection.rollbacks, 0)
-        self.assertEqual(procedure_connection.rollbacks, 0)
-        self.assertTrue(view_cursor.closed)
-        self.assertTrue(procedure_cursor.closed)
-
-    def test_postgres_rolls_back_failed_function_creation(self):
+    def test_postgres_rolls_back_failed_creation(self):
         cursor = FakeCursor(execute_error=RuntimeError("syntax error"))
         connection = FakeConnection(cursor)
         target = PostgresTarget(
@@ -273,7 +230,7 @@ class CatalogAdapterTests(unittest.TestCase):
         )
 
         with self.assertRaisesRegex(RuntimeError, "syntax error"):
-            target.create_function("broken SQL")
+            target.create("broken SQL")
 
         self.assertEqual(connection.commits, 0)
         self.assertEqual(connection.rollbacks, 1)

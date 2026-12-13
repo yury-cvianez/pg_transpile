@@ -1,5 +1,4 @@
 import json
-import re
 import tempfile
 import unittest
 from contextlib import contextmanager
@@ -8,8 +7,9 @@ from pathlib import Path
 
 from pg_transpile.cli import main
 from pg_transpile.migration_run import MigrationRun, MigrationStatus, ObjectKind
+from tests.memory_target import MemoryTarget
 
-_CREATED_NAME = re.compile(r'CREATE (FUNCTION|VIEW|PROCEDURE) "([^"]+)"\."([^"]+)"')
+ITEM_TABLE = (("app", "Item"),)
 
 
 class MemorySource:
@@ -33,44 +33,6 @@ class MemorySource:
 
     def get_result_columns(self, _kind, _name):
         return None
-
-
-class MemoryTarget:
-    """PostgreSQL destination holding pre-existing tables and created objects."""
-
-    def __init__(self, tables=(("app", "Item"),)):
-        self.relations = set(tables)
-        self.routines = set()
-        self.created = []
-        self.dependency_checks = []
-
-    def validate(self):
-        pass
-
-    def function_exists(self, _name, _argument_types=None):
-        return False
-
-    def view_exists(self, _name):
-        return False
-
-    def procedure_exists(self, _name, _argument_types):
-        return False
-
-    def dependency_exists(self, kind, schema, name):
-        self.dependency_checks.append((kind.value, schema, name))
-        if kind.value == "relation":
-            return (schema, name) in self.relations
-        return (kind.value, schema, name) in self.routines
-
-    def _create(self, sql):
-        kind, schema, name = _CREATED_NAME.search(sql).groups()
-        self.created.append(name)
-        if kind == "VIEW":
-            self.relations.add((schema, name))
-        else:
-            self.routines.add((kind.lower(), schema, name))
-
-    create_function = create_view = create_procedure = _create
 
 
 class MemoryConnector:
@@ -127,7 +89,7 @@ class DependencyMigrationTests(unittest.TestCase):
         self.directory.cleanup()
 
     def migrate(self, definitions, target=None):
-        target = MemoryTarget() if target is None else target
+        target = MemoryTarget(tables=ITEM_TABLE) if target is None else target
         result = MigrationRun(
             self.credentials_path,
             MemoryConnector(MemorySource(definitions), target),
@@ -170,7 +132,7 @@ class DependencyMigrationTests(unittest.TestCase):
                 ("Total", "ActiveItems", "BaseItems", "Refresh", "Purge"), MigrationStatus.CREATED
             ),
         )
-        self.assertEqual(target.created, ["BaseItems", "ActiveItems", "Total", "Purge", "Refresh"])
+        self.assertEqual(target.created_names, ["BaseItems", "ActiveItems", "Total", "Purge", "Refresh"])
 
 
     def test_blocked_object_is_retried_once_and_reports_pending_dependency(self):
@@ -186,7 +148,7 @@ class DependencyMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(target.created, ["Independent"])
+        self.assertEqual(target.created_names, ["Independent"])
         self.assertEqual(outcomes["Independent"].status, MigrationStatus.CREATED)
         for name, pending in (
             ("Orphan", '"app"."Missing" (tabela ou View)'),
@@ -227,7 +189,7 @@ class DependencyMigrationTests(unittest.TestCase):
             MemoryTarget(tables=(("app", "Item"), ("sales", "Orders"))),
         )
 
-        self.assertEqual(target.created, ["SameDatabase", "OtherSchema"])
+        self.assertEqual(target.created_names, ["SameDatabase", "OtherSchema"])
         self.assertIn(("relation", "app", "Item"), target.dependency_checks)
         self.assertIn(("relation", "sales", "Orders"), target.dependency_checks)
         for name, reference in (
@@ -252,7 +214,7 @@ class DependencyMigrationTests(unittest.TestCase):
             }
         )
 
-        self.assertEqual(target.created, [])
+        self.assertEqual(target.created_names, [])
         self.assertIn('"app"."Pong" (Procedure)', outcomes["Ping"].error)
         self.assertIn('"app"."Ping" (Procedure)', outcomes["Pong"].error)
 
@@ -263,7 +225,7 @@ class DependencyMigrationTests(unittest.TestCase):
             ["--credentials", str(self.credentials_path)],
             connector=MemoryConnector(
                 MemorySource({ObjectKind.VIEW: {"Orphan": view("Orphan", "SELECT id FROM dbo.Missing")}}),
-                MemoryTarget(),
+                MemoryTarget(tables=ITEM_TABLE),
             ),
             selector=SelectAll(),
             output=output,

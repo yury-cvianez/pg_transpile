@@ -13,6 +13,7 @@ from pg_transpile.credentials import CredentialError
 from pg_transpile.errors import MigrationError
 from pg_transpile.migration_run import MigrationRun, ObjectKind, MigrationSelection
 from pg_transpile.selection import ConsoleSelector
+from tests.memory_target import MemoryTarget
 
 
 class FakeSource:
@@ -46,36 +47,6 @@ class FakeSource:
 
     def get_procedure_definition(self, name):
         return f"CREATE PROCEDURE dbo.{name} AS BEGIN END"
-
-
-class FakeTarget:
-    def __init__(self, validation_error=None):
-        self.validation_error = validation_error
-        self.validated = False
-        self.created_functions = []
-
-    def validate(self):
-        self.validated = True
-        if self.validation_error:
-            raise self.validation_error
-
-    def function_exists(self, _name, _argument_types=None):
-        return False
-
-    def view_exists(self, _name):
-        return False
-
-    def procedure_exists(self, _name, _argument_types):
-        return False
-
-    def create_function(self, sql):
-        self.created_functions.append(sql)
-
-    def create_view(self, _sql):
-        pass
-
-    def create_procedure(self, _sql):
-        pass
 
 
 class FakeConnector:
@@ -142,7 +113,7 @@ class MigrationRunTests(unittest.TestCase):
                 ObjectKind.PROCEDURE: ("refresh_orders",),
             }
         )
-        target = FakeTarget()
+        target = MemoryTarget()
         connector = FakeConnector(source, target)
         selector = FakeSelector(
             {
@@ -184,7 +155,7 @@ class MigrationRunTests(unittest.TestCase):
         data = json.loads(self.credentials_path.read_text(encoding="utf-8"))
         del data["target"]["schema"]
         self.credentials_path.write_text(json.dumps(data), encoding="utf-8")
-        connector = FakeConnector(FakeSource(), FakeTarget())
+        connector = FakeConnector(FakeSource(), MemoryTarget())
         selector = FakeSelector({})
 
         with self.assertRaisesRegex(CredentialError, "target.schema"):
@@ -195,7 +166,7 @@ class MigrationRunTests(unittest.TestCase):
 
     def test_destination_validation_failure_stops_before_object_selection(self):
         source = FakeSource({ObjectKind.FUNCTION: ("calculate_total",)})
-        target = FakeTarget(RuntimeError("destination schema is missing"))
+        target = MemoryTarget(validation_error=RuntimeError("destination schema is missing"))
         connector = FakeConnector(source, target)
         selector = FakeSelector({})
 
@@ -214,7 +185,7 @@ class MigrationRunTests(unittest.TestCase):
                 ObjectKind.PROCEDURE: ("refresh_orders",),
             }
         )
-        connector = FakeConnector(source, FakeTarget())
+        connector = FakeConnector(source, MemoryTarget())
         responses = iter(("*", "", "2", "", ""))
         output = StringIO()
         selector = ConsoleSelector(lambda _prompt: next(responses), output)
@@ -274,7 +245,7 @@ class MigrationRunTests(unittest.TestCase):
                 ObjectKind.PROCEDURE: ("refresh_orders",),
             }
         )
-        connector = FakeConnector(source, FakeTarget())
+        connector = FakeConnector(source, MemoryTarget())
         selector = FakeSelector(
             {ObjectKind.FUNCTION: ("calculate_total",), ObjectKind.PROCEDURE: ()}
         )
@@ -328,7 +299,7 @@ class InteractiveSessionTests(unittest.TestCase):
     def run_session(self, *responses):
         return main(
             ["--credentials", str(self.credentials_path)],
-            connector=FakeConnector(self.source, FakeTarget()),
+            connector=FakeConnector(self.source, MemoryTarget()),
             selector=self.selector,
             output=self.output,
             error_output=self.error_output,
@@ -370,7 +341,7 @@ class InteractiveSessionTests(unittest.TestCase):
 
         exit_code = main(
             ["--credentials", str(self.credentials_path)],
-            connector=FakeConnector(self.source, FakeTarget()),
+            connector=FakeConnector(self.source, MemoryTarget()),
             selector=self.selector,
             output=self.output,
             error_output=self.error_output,
@@ -387,7 +358,7 @@ class InteractiveSessionTests(unittest.TestCase):
 
         exit_code = main(
             ["--credentials", str(self.credentials_path)],
-            connector=FakeConnector(self.source, FakeTarget()),
+            connector=FakeConnector(self.source, MemoryTarget()),
             selector=IdleSelector(),
             output=self.output,
             error_output=self.error_output,

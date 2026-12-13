@@ -184,6 +184,45 @@ class SqlServerCatalog:
         self._connection.close()
 
 
+_PROKIND = {ObjectKind.FUNCTION: "f", ObjectKind.PROCEDURE: "p"}
+_VIEW_QUERY = (
+    "SELECT EXISTS ("
+    "SELECT 1 FROM pg_catalog.pg_class AS relation "
+    "JOIN pg_catalog.pg_namespace AS target_schema "
+    "ON target_schema.oid = relation.relnamespace "
+    "WHERE target_schema.nspname = %s AND relation.relname = %s "
+    "AND relation.relkind = 'v')"
+)
+_RELATION_QUERY = (
+    "SELECT EXISTS ("
+    "SELECT 1 FROM pg_catalog.pg_class AS relation "
+    "JOIN pg_catalog.pg_namespace AS target_schema "
+    "ON target_schema.oid = relation.relnamespace "
+    "WHERE target_schema.nspname = %s AND relation.relname = %s "
+    "AND relation.relkind IN ('r', 'p', 'v', 'm', 'f'))"
+)
+_ROUTINE_QUERY = (
+    "SELECT EXISTS ("
+    "SELECT 1 FROM pg_catalog.pg_proc AS proc "
+    "JOIN pg_catalog.pg_namespace AS target_schema "
+    "ON target_schema.oid = proc.pronamespace "
+    "WHERE target_schema.nspname = %s AND proc.proname = %s "
+    "AND proc.prokind = %s)"
+)
+# proargtypes holds input and INOUT types; OUT parameters are not part of it.
+_SIGNATURE_QUERY = (
+    "SELECT proc.prokind FROM pg_catalog.pg_proc AS proc "
+    "JOIN pg_catalog.pg_namespace AS target_schema "
+    "ON target_schema.oid = proc.pronamespace "
+    "WHERE target_schema.nspname = %s AND proc.proname = %s "
+    "AND proc.pronargs = %s "
+    "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
+    "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
+    "FROM unnest(%s::text[]) WITH ORDINALITY "
+    "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' ')"
+)
+
+
 class PostgresTarget:
     def __init__(self, connection, credentials: TargetCredentials) -> None:
         self._connection = connection
@@ -223,126 +262,35 @@ class PostgresTarget:
         finally:
             cursor.close()
 
-    def function_exists(
-        self, name: str, argument_types: tuple[str, ...] | None = None
-    ) -> bool:
-        if argument_types is not None:
-            cursor = self._connection.cursor()
-            try:
-                cursor.execute(
-                    "SELECT EXISTS ("
-                    "SELECT 1 FROM pg_catalog.pg_proc AS proc "
-                    "JOIN pg_catalog.pg_namespace AS target_schema "
-                    "ON target_schema.oid = proc.pronamespace "
-                    "WHERE target_schema.nspname = %s AND proc.proname = %s "
-                    "AND proc.prokind = 'f' AND proc.pronargs = %s "
-                    "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
-                    "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
-                    "FROM unnest(%s::text[]) WITH ORDINALITY "
-                    "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' '))",
-                    (self._schema, name, len(argument_types), list(argument_types)),
-                )
-                row = cursor.fetchone()
-                return bool(row and row[0])
-            finally:
-                cursor.close()
-        return self._object_exists(
-            "SELECT EXISTS ("
-            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
-            "JOIN pg_catalog.pg_namespace AS target_schema "
-            "ON target_schema.oid = proc.pronamespace "
-            "WHERE target_schema.nspname = %s AND proc.proname = %s "
-            "AND proc.prokind = 'f')",
-            name,
-        )
-
-    def view_exists(self, name: str) -> bool:
-        return self._object_exists(
-            "SELECT EXISTS ("
-            "SELECT 1 FROM pg_catalog.pg_class AS relation "
-            "JOIN pg_catalog.pg_namespace AS target_schema "
-            "ON target_schema.oid = relation.relnamespace "
-            "WHERE target_schema.nspname = %s AND relation.relname = %s "
-            "AND relation.relkind = 'v')",
-            name,
-        )
-
-    def procedure_exists(self, name: str, argument_types: tuple[str, ...]) -> bool:
+    def existing_kind(
+        self, kind: ObjectKind, name: str, argument_types: tuple[str, ...] | None = None
+    ) -> ObjectKind | None:
+        if kind is ObjectKind.VIEW:
+            return kind if self._exists(_VIEW_QUERY, (self._schema, name)) else None
+        if argument_types is None:
+            found = self._exists(_ROUTINE_QUERY, (self._schema, name, _PROKIND[kind]))
+            return kind if found else None
+        # Function and Procedure share pg_proc's (name, argument types) key.
         cursor = self._connection.cursor()
         try:
             cursor.execute(
-                "SELECT EXISTS ("
-                "SELECT 1 FROM pg_catalog.pg_proc AS proc "
-                "JOIN pg_catalog.pg_namespace AS target_schema "
-                "ON target_schema.oid = proc.pronamespace "
-                "WHERE target_schema.nspname = %s AND proc.proname = %s "
-                "AND proc.prokind = 'p' AND proc.pronargs = %s "
-                "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
-                "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
-                "FROM unnest(%s::text[]) WITH ORDINALITY "
-                "AS argument_type(type_name, ordinal) ORDER BY argument_type.ordinal), ' '))",
+                _SIGNATURE_QUERY,
                 (self._schema, name, len(argument_types), list(argument_types)),
             )
             row = cursor.fetchone()
-            return bool(row and row[0])
         finally:
             cursor.close()
-
-    _DEPENDENCY_QUERIES = {
-        DependencyKind.RELATION: (
-            "SELECT EXISTS ("
-            "SELECT 1 FROM pg_catalog.pg_class AS relation "
-            "JOIN pg_catalog.pg_namespace AS target_schema "
-            "ON target_schema.oid = relation.relnamespace "
-            "WHERE target_schema.nspname = %s AND relation.relname = %s "
-            "AND relation.relkind IN ('r', 'p', 'v', 'm', 'f'))"
-        ),
-        DependencyKind.FUNCTION: (
-            "SELECT EXISTS ("
-            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
-            "JOIN pg_catalog.pg_namespace AS target_schema "
-            "ON target_schema.oid = proc.pronamespace "
-            "WHERE target_schema.nspname = %s AND proc.proname = %s "
-            "AND proc.prokind = 'f')"
-        ),
-        DependencyKind.PROCEDURE: (
-            "SELECT EXISTS ("
-            "SELECT 1 FROM pg_catalog.pg_proc AS proc "
-            "JOIN pg_catalog.pg_namespace AS target_schema "
-            "ON target_schema.oid = proc.pronamespace "
-            "WHERE target_schema.nspname = %s AND proc.proname = %s "
-            "AND proc.prokind = 'p')"
-        ),
-    }
+        if row is None:
+            return None
+        return ObjectKind.PROCEDURE if row[0] == "p" else ObjectKind.FUNCTION
 
     def dependency_exists(self, kind: DependencyKind, schema: str, name: str) -> bool:
-        cursor = self._connection.cursor()
-        try:
-            cursor.execute(self._DEPENDENCY_QUERIES[kind], (schema, name))
-            row = cursor.fetchone()
-            return bool(row and row[0])
-        finally:
-            cursor.close()
+        if kind is DependencyKind.RELATION:
+            return self._exists(_RELATION_QUERY, (schema, name))
+        prokind = "p" if kind is DependencyKind.PROCEDURE else "f"
+        return self._exists(_ROUTINE_QUERY, (schema, name, prokind))
 
-    def _object_exists(self, query: str, name: str) -> bool:
-        cursor = self._connection.cursor()
-        try:
-            cursor.execute(query, (self._schema, name))
-            row = cursor.fetchone()
-            return bool(row and row[0])
-        finally:
-            cursor.close()
-
-    def create_function(self, sql: str) -> None:
-        self._create_object(sql)
-
-    def create_view(self, sql: str) -> None:
-        self._create_object(sql)
-
-    def create_procedure(self, sql: str) -> None:
-        self._create_object(sql)
-
-    def _create_object(self, sql: str) -> None:
+    def create(self, sql: str) -> None:
         cursor = self._connection.cursor()
         try:
             cursor.execute(sql)
@@ -350,6 +298,15 @@ class PostgresTarget:
         except Exception:
             self._connection.rollback()
             raise
+        finally:
+            cursor.close()
+
+    def _exists(self, query: str, parameters: tuple) -> bool:
+        cursor = self._connection.cursor()
+        try:
+            cursor.execute(query, parameters)
+            row = cursor.fetchone()
+            return bool(row and row[0])
         finally:
             cursor.close()
 

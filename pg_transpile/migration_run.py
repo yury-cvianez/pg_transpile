@@ -61,24 +61,26 @@ class SourceCatalog(Protocol):
 
 
 class TargetCatalog(Protocol):
+    """The PostgreSQL destination, in its configured schema."""
+
     def validate(self) -> None: ...
 
-    def function_exists(
-        self, name: str, argument_types: tuple[str, ...] | None = None
-    ) -> bool: ...
-
-    def create_function(self, sql: str) -> None: ...
-
-    def view_exists(self, name: str) -> bool: ...
-
-    def procedure_exists(self, name: str, argument_types: tuple[str, ...]) -> bool: ...
-
-    def create_view(self, sql: str) -> None: ...
-
-    def create_procedure(self, sql: str) -> None: ...
+    def existing_kind(
+        self, kind: ObjectKind, name: str, argument_types: tuple[str, ...] | None = None
+    ) -> ObjectKind | None:
+        """The kind of the object already holding this Objeto de destino's
+        place, or None. A View is found by name among Views. A Function or
+        Procedure with ``argument_types`` is found by signature among both
+        kinds, since they share it (ADR 0005); without them, by name among
+        routines of ``kind``."""
+        ...
 
     def dependency_exists(self, kind: DependencyKind, schema: str, name: str) -> bool:
         """Whether a relation (table or View), Function or Procedure exists."""
+        ...
+
+    def create(self, sql: str) -> None:
+        """Run one CREATE and commit it; nothing stays on failure."""
         ...
 
 
@@ -116,13 +118,16 @@ class MigrationRun:
         with self._connector.connect(credentials) as (source, target):
             source.validate()
             target.validate()
+            definitions = _SourceDefinitions(source)
             selected: dict[ObjectKind, tuple[str, ...]] = {kind: () for kind in _KINDS}
             for kind in _KINDS if kinds is None else kinds:
                 names = tuple(source.list_objects(kind))
                 # Existing objects are not replaced (ADR 0001): only the
                 # others are offered.
                 pending = tuple(
-                    name for name in names if not _exists_in_target(kind, name, source, target)
+                    name
+                    for name in names
+                    if not _exists_in_target(kind, name, definitions, target)
                 )
                 choices = (
                     tuple(self._selector.select(kind, pending, len(names) - len(pending)))
@@ -131,7 +136,7 @@ class MigrationRun:
                 )
                 _validate_selection(kind, pending, choices)
                 selected[kind] = choices
-            results = _migrate_batch(selected, source, target, credentials)
+            results = _migrate_batch(selected, source, definitions, target, credentials)
 
         def migrations(kind: ObjectKind) -> tuple[ObjectMigrationResult, ...]:
             return tuple(results[kind, name] for name in selected[kind])
@@ -183,6 +188,7 @@ class _ConvertedObject:
 def _migrate_batch(
     selected: dict[ObjectKind, tuple[str, ...]],
     source: SourceCatalog,
+    definitions: "_SourceDefinitions",
     target: TargetCatalog,
     credentials: MigrationCredentials,
 ) -> dict[tuple[ObjectKind, str], ObjectMigrationResult]:
@@ -196,7 +202,7 @@ def _migrate_batch(
     converted = []
     for kind in _KINDS:
         for name in selected[kind]:
-            outcome = _convert_object(kind, name, source, target, credentials)
+            outcome = _convert_object(kind, name, source, definitions, target, credentials)
             if isinstance(outcome, ObjectMigrationResult):
                 results[kind, name] = outcome
             else:
@@ -227,6 +233,7 @@ def _convert_object(
     kind: ObjectKind,
     name: str,
     source: SourceCatalog,
+    definitions: "_SourceDefinitions",
     target: TargetCatalog,
     credentials: MigrationCredentials,
 ) -> ObjectMigrationResult | _ConvertedObject:
@@ -235,17 +242,18 @@ def _convert_object(
         # A Function or View keeps its kind, so an existing one is skipped
         # without reading its definition. A Procedure's Objeto de destino
         # (kind and signature) is only known after reading it (ADR 0005).
-        if kind is not ObjectKind.PROCEDURE and _object_exists(target, kind, name):
-            return ObjectMigrationResult(name, MigrationStatus.SKIPPED, target_kind=kind)
-        definition = _object_definition(source, kind, name)
-        if not definition:
-            raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
-        source_object = read_source_object(definition)
-        if source_object.source_kind is not kind:
-            raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
+        if kind is not ObjectKind.PROCEDURE:
+            existing_kind = target.existing_kind(kind, name)
+            if existing_kind is not None:
+                return ObjectMigrationResult(
+                    name, MigrationStatus.SKIPPED, target_kind=existing_kind
+                )
+        source_object = _read_source_object(definitions, kind, name)
         target_kind = source_object.target_kind
         if kind is ObjectKind.PROCEDURE:
-            existing_kind = _existing_routine_kind(target, name, source_object)
+            existing_kind = target.existing_kind(
+                target_kind, name, source_object.target_argument_types
+            )
             if existing_kind is not None:
                 return ObjectMigrationResult(
                     name, MigrationStatus.SKIPPED, target_kind=existing_kind
@@ -300,38 +308,48 @@ def _convert_object(
     )
 
 
+class _SourceDefinitions:
+    """Source definitions of one round, each read once: listing a Procedure
+    already reads it, and its migration reuses that read."""
+
+    def __init__(self, source: SourceCatalog) -> None:
+        self._source = source
+        self._read: dict[tuple[ObjectKind, str], str | None] = {}
+
+    def get(self, kind: ObjectKind, name: str) -> str | None:
+        if (kind, name) not in self._read:
+            self._read[kind, name] = _object_definition(self._source, kind, name)
+        return self._read[kind, name]
+
+
+def _read_source_object(
+    definitions: _SourceDefinitions, kind: ObjectKind, name: str
+) -> SourceObject:
+    definition = definitions.get(kind, name)
+    if not definition:
+        raise MigrationError(f"A definição T-SQL da {kind.value} não está disponível.")
+    source_object = read_source_object(definition)
+    if source_object.source_kind is not kind:
+        raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
+    return source_object
+
+
 def _exists_in_target(
-    kind: ObjectKind, name: str, source: SourceCatalog, target: TargetCatalog
+    kind: ObjectKind, name: str, definitions: _SourceDefinitions, target: TargetCatalog
 ) -> bool:
     """Whether the object's Objeto de destino exists, as _convert_object decides."""
     if kind is not ObjectKind.PROCEDURE:
-        return _object_exists(target, kind, name)
+        return target.existing_kind(kind, name) is not None
     try:
-        source_object = read_source_object(_object_definition(source, kind, name) or "")
+        source_object = _read_source_object(definitions, kind, name)
     except Exception:
         return False  # listed, so the migration reports the failure
     return (
-        source_object.source_kind is kind
-        and _existing_routine_kind(target, name, source_object) is not None
+        target.existing_kind(
+            source_object.target_kind, name, source_object.target_argument_types
+        )
+        is not None
     )
-
-
-def _existing_routine_kind(
-    target: TargetCatalog, name: str, source_object: SourceObject
-) -> ObjectKind | None:
-    """The kind of the routine holding the Objeto de destino's signature.
-
-    Function and Procedure share pg_proc: one of the other kind with the same
-    argument types (an earlier conversion, ADR 0005) also holds it.
-    """
-    target_kind = source_object.target_kind
-    other_kind = (
-        ObjectKind.FUNCTION if target_kind is ObjectKind.PROCEDURE else ObjectKind.PROCEDURE
-    )
-    for kind in (target_kind, other_kind):
-        if _object_exists(target, kind, name, source_object.target_argument_types):
-            return kind
-    return None
 
 
 def _dependency_order(items: list[_ConvertedObject]) -> list[_ConvertedObject]:
@@ -381,7 +399,7 @@ def _missing_dependencies(
 
 def _create(target: TargetCatalog, item: _ConvertedObject) -> ObjectMigrationResult:
     try:
-        _create_object(target, item.target_kind, item.sql)
+        target.create(item.sql)
     except Exception as error:
         return ObjectMigrationResult(
             item.name,
@@ -401,35 +419,6 @@ def _object_definition(source: SourceCatalog, kind: ObjectKind, name: str) -> st
     if kind is ObjectKind.PROCEDURE:
         return source.get_procedure_definition(name)
     raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
-
-
-def _object_exists(
-    target: TargetCatalog,
-    kind: ObjectKind,
-    name: str,
-    argument_types: tuple[str, ...] | None = None,
-) -> bool:
-    """With ``argument_types`` None, any routine with the name counts."""
-    if kind is ObjectKind.FUNCTION:
-        if argument_types is None:
-            return target.function_exists(name)
-        return target.function_exists(name, argument_types)
-    if kind is ObjectKind.VIEW:
-        return target.view_exists(name)
-    if kind is ObjectKind.PROCEDURE:
-        return target.procedure_exists(name, argument_types or ())
-    raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
-
-
-def _create_object(target: TargetCatalog, kind: ObjectKind, sql: str) -> None:
-    if kind is ObjectKind.FUNCTION:
-        target.create_function(sql)
-    elif kind is ObjectKind.VIEW:
-        target.create_view(sql)
-    elif kind is ObjectKind.PROCEDURE:
-        target.create_procedure(sql)
-    else:
-        raise ValueError(f"Tipo de objeto não suportado: {kind!r}")
 
 
 def _validate_selection(

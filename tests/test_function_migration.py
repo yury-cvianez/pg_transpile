@@ -11,6 +11,7 @@ from pg_transpile.migration_run import (
     MigrationRun,
     ObjectKind,
 )
+from tests.memory_target import MemoryTarget
 
 
 class MemorySource:
@@ -29,20 +30,11 @@ class MemorySource:
         return self.definitions.get(name)
 
 
-class MemoryTarget:
-    def __init__(self):
-        self.created = []
-
-    def validate(self):
-        pass
-
-    def function_exists(self, name):
-        return name == "already"
-
-    def create_function(self, sql):
-        if '"db_error"' in sql:
-            raise RuntimeError('syntax error near "db_error"')
-        self.created.append(sql)
+def function_target():
+    """A destination where "already" exists and creating "db_error" fails."""
+    target = MemoryTarget(failures={'"db_error"': RuntimeError('syntax error near "db_error"')})
+    target.add_routine(ObjectKind.FUNCTION, "already")
+    return target
 
 
 class MemoryConnector:
@@ -100,7 +92,7 @@ class FunctionMigrationTests(unittest.TestCase):
                 "good": "CREATE FUNCTION dbo.Good() RETURNS INT AS BEGIN RETURN 1; END",
             }
         )
-        target = MemoryTarget()
+        target = function_target()
         result = MigrationRun(
             self.credentials_path,
             MemoryConnector(source, target),
@@ -117,8 +109,8 @@ class FunctionMigrationTests(unittest.TestCase):
             },
         )
         self.assertEqual(source.read_names, ["unsupported", "db_error", "good"])
-        self.assertEqual(len(target.created), 1)
-        self.assertIn('CREATE FUNCTION "app"."Good"()', target.created[0])
+        self.assertEqual(len(target.created_sql(ObjectKind.FUNCTION)), 1)
+        self.assertIn('CREATE FUNCTION "app"."Good"()', target.created_sql(ObjectKind.FUNCTION)[0])
         self.assertIn("CURSOR", result.function_migrations[0].error)
         self.assertIn('CREATE FUNCTION "app"."db_error"()', result.function_migrations[1].sql)
         self.assertIn("syntax error near", result.function_migrations[1].error)
@@ -134,7 +126,7 @@ class FunctionMigrationTests(unittest.TestCase):
             return (("a", "int"),)
 
         source.get_result_columns = get_result_columns
-        target = MemoryTarget()
+        target = function_target()
         result = MigrationRun(
             self.credentials_path, MemoryConnector(source, target), SelectFunctions()
         ).execute()
@@ -142,7 +134,7 @@ class FunctionMigrationTests(unittest.TestCase):
         statuses = {outcome.name: outcome.status for outcome in result.function_migrations}
         self.assertEqual(statuses["good"], FunctionMigrationStatus.CREATED)
         self.assertEqual(described, [(ObjectKind.FUNCTION, "good")])
-        self.assertIn('RETURNS TABLE ("a" INTEGER)', target.created[0])
+        self.assertIn('RETURNS TABLE ("a" INTEGER)', target.created_sql(ObjectKind.FUNCTION)[0])
 
     def test_cli_reports_function_failure_sql_and_nonzero_status(self):
         source = MemorySource(
@@ -151,7 +143,7 @@ class FunctionMigrationTests(unittest.TestCase):
                 "good": "CREATE FUNCTION dbo.Good() RETURNS INT AS BEGIN RETURN 1; END",
             }
         )
-        target = MemoryTarget()
+        target = function_target()
         output = StringIO()
         error_output = StringIO()
 
@@ -168,7 +160,7 @@ class FunctionMigrationTests(unittest.TestCase):
         self.assertIn("✘ Function db_error\n    syntax error near", output.getvalue())
         self.assertIn('    SQL convertido:\n      CREATE FUNCTION "app"."db_error"()', output.getvalue())
         self.assertIn("syntax error near", output.getvalue())
-        self.assertEqual(len(target.created), 1)
+        self.assertEqual(len(target.created_sql(ObjectKind.FUNCTION)), 1)
         self.assertEqual(error_output.getvalue(), "")
 
 
