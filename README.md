@@ -2,6 +2,8 @@
 
 Reads SQL Server Procedures, Views, and Functions and translates supported definitions to PostgreSQL, with the goal of preserving observable behavior (behavioral equivalence). The work object is the SQL definition, not the data.
 
+**Current version: 1.0.0** (2026-12-13). See [Releases](#releases).
+
 ## How it works
 
 A run goes through these steps, in order:
@@ -325,6 +327,19 @@ During migration, a source Procedure becomes one of three PostgreSQL objects (do
 Mutually exclusive result queries (in `IF`/`ELSE` branches) count as one result set and must have compatible output columns.
 
 Unsupported syntax raises `TranspileError` with a source position; no SQL is returned for a partial conversion. The lexer and parser are implemented in this project and use the local keyword vocabulary without `sqlparse` or another parsing library.
+
+## Releases
+
+Versions are git tags (`v1.0.0`, …) on `main`. A version number changes when the supported T-SQL subset, the converted SQL, the terminal session or the credentials format changes.
+
+### 1.0.0 (2026-12-13)
+
+First official version.
+
+- **Migration:** SQL Server 2022 to PostgreSQL 17/18. Functions, Views and Procedures of one schema are selected in the terminal, converted, ordered by Dependência and created one transaction per object. Existing objects are never replaced (docs/adr/0001), and the selection lists only those not yet in the target.
+- **Terminal session:** filterable, paginated selection; a report with created, existing and failed objects; more rounds in the same session until `sair` (see [Terminal session](#terminal-session)).
+- **Transpiler:** the T-SQL subset under [Transpile supported definitions](#transpile-supported-definitions), with the decisions recorded in docs/adr/0001 to 0013: TRY/CATCH with a transaction, a Procedure with a result becoming a Function, date functions, `UPDLOCK` as `FOR UPDATE`, `CAST` to `BIT`, and `sp_executesql` with fixed text.
+- **Known limits:** everything under [Restrictions and cautions](#restrictions-and-cautions). In particular, no tables or data are migrated, created routines are not executed or compared with the source, and callers of a Procedure that became a Function must be changed by hand.
 
 ## Tests
 
