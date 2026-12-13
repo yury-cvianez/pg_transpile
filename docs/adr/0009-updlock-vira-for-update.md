@@ -9,7 +9,7 @@ PERFORM 1 FROM t AS "T" WHERE <mesmo predicado> FOR UPDATE OF "T";
 
 A trava é um comando separado porque o PostgreSQL rejeita `FOR UPDATE` junto com agregações, `GROUP BY` ou `DISTINCT`, e o caso comum é `SELECT @n = COUNT(*) … WITH (UPDLOCK, HOLDLOCK)`. Só as tabelas com a dica entram em `FOR UPDATE OF`. A trava dura até o fim da transação de quem chama (ADR 0002).
 
-São aceitas as dicas `UPDLOCK`, `HOLDLOCK` e `ROWLOCK`, sempre com `UPDLOCK`, e só em `SELECT` de comando de Procedure (de resultado, de atribuição ou `SELECT … INTO`). As demais dicas (`NOLOCK`, `HOLDLOCK` sozinho, …) e a dica em View, Function, subconsulta, CTE ou tabela do lado opcional de um `LEFT JOIN` são rejeitadas.
+São aceitas as dicas `UPDLOCK`, `HOLDLOCK` e `ROWLOCK`, sempre com `UPDLOCK`, e só em `SELECT` de comando de Procedure (de resultado, de atribuição ou `SELECT … INTO`). As demais dicas (`NOLOCK`, `HOLDLOCK` sozinho, …) e a dica em View, Function, subconsulta, CTE ou tabela do lado opcional de um `LEFT JOIN` são rejeitadas. Também é rejeitado o `SELECT` com a dica que tem `WITH` (a trava separada não carrega as CTEs) ou `TOP` (a trava cobriria todas as linhas do predicado, não só as `n` primeiras; ver ADR 0011). Todas essas regras ficam na validação do parser; o converter só gera a trava.
 
 ## Consequências
 

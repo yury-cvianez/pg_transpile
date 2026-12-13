@@ -416,6 +416,7 @@ class Insert:
     columns: tuple[Identifier, ...]
     values: tuple[Expression, ...] = ()
     query: SelectStatement | None = None
+    row_count_read: bool = False  # its row count is read by the next statement (@@ROWCOUNT)
 
 
 @dataclass(frozen=True)
@@ -428,12 +429,14 @@ class Update:
     source: TableReference | None = None
     joins: tuple[Join, ...] = ()
     ctes: tuple[CommonTableExpression, ...] = ()
+    row_count_read: bool = False  # its row count is read by the next statement (@@ROWCOUNT)
 
 
 @dataclass(frozen=True)
 class Delete:
     table: Identifier
     predicate: Expression | None = None
+    row_count_read: bool = False  # its row count is read by the next statement (@@ROWCOUNT)
 
 
 @dataclass(frozen=True)
@@ -447,6 +450,7 @@ class SelectAssignment:
 
     targets: tuple[ParameterReference, ...]
     select: SelectStatement
+    row_count_read: bool = False  # its row count is read by the next statement (@@ROWCOUNT)
 
 
 Statement = (
@@ -463,6 +467,11 @@ ROW_AFFECTING_STATEMENTS = (Insert, Update, Delete, SelectAssignment)
 DATA_CHANGING_STATEMENTS = (
     Insert, Update, Delete, Execute, CreateTempTable, CreateTempTableAs, DropTable
 )
+
+
+def is_text_literal(expression: Expression | None) -> bool:
+    """A T-SQL string literal ('…' or N'…'), kept quoted in Literal.value."""
+    return isinstance(expression, Literal) and expression.value.startswith("'")
 
 
 def changes_only_temporary_table(statement: Statement) -> bool:

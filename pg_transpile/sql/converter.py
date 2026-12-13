@@ -404,12 +404,11 @@ def _statements(
     target_schema: str | None = None,
     **options,
 ) -> list[str]:
-    """Render a block, capturing @@ROWCOUNT where the next statement reads it."""
+    """Render a block, capturing @@ROWCOUNT where the parser marked it read."""
     row_count = _local(_ROW_COUNT_VARIABLE)
     lines = []
-    for index, statement in enumerate(statements):
-        following = statements[index + 1] if index + 1 < len(statements) else None
-        capture = following is not None and _reads_row_count(following)
+    for statement in statements:
+        capture = _row_count_is_read(statement)
         if isinstance(statement, ast.LOCKING_STATEMENTS) and ast.locked_tables(statement.select):
             lines.extend(
                 _row_lock(statement.select, source, variable_names, indent, source_schema, target_schema, options)
@@ -445,11 +444,6 @@ def _row_lock(
     A separate PERFORM keeps the SELECT as it is: PostgreSQL rejects FOR
     UPDATE together with aggregates, GROUP BY or DISTINCT.
     """
-    if select.ctes:
-        raise TranspileError("UPDLOCK em SELECT com WITH não é suportado", source, 0)
-    if select.top is not None:
-        # The lock would cover every matching row, not just the TOP ones.
-        raise TranspileError("UPDLOCK em SELECT com TOP não é suportado", source, 0)
     lock_query = ast.SelectStatement(
         (ast.SelectItem(ast.Literal("1")),), select.source, select.joins, select.predicate
     )
@@ -873,7 +867,7 @@ def _routine_header(
     hidden = []
     if _any_statement(statements, lambda item: isinstance(item, ast.SelectAssignment)):
         hidden.append((_ASSIGNMENT_ROW_VARIABLE, "RECORD"))
-    if _any_statement(statements, _reads_row_count):
+    if _any_statement(statements, _row_count_is_read):
         hidden.append((_ROW_COUNT_VARIABLE, "INTEGER"))
     variable_types = {
         variable.name.casefold(): variable.data_type for variable in (*parameters, *declarations)
@@ -939,18 +933,8 @@ def _any_statement(statements: tuple[ast.Statement, ...], predicate) -> bool:
     )
 
 
-def _reads_row_count(statement: ast.Statement) -> bool:
-    if isinstance(statement, ast.Assignment):
-        return _contains_row_count(statement.value)
-    if isinstance(statement, ast.Conditional):
-        return _contains_row_count(statement.condition)
-    return False
-
-
-def _contains_row_count(expression: ast.Expression) -> bool:
-    return isinstance(expression, ast.RowCount) or any(
-        _contains_row_count(child) for child in ast.child_expressions(expression)
-    )
+def _row_count_is_read(statement: ast.Statement) -> bool:
+    return isinstance(statement, ast.ROW_AFFECTING_STATEMENTS) and statement.row_count_read
 
 
 def _parameter(
@@ -1846,7 +1830,7 @@ def _infer_result_expression_type(
             raise TranspileError(f"Parâmetro não declarado: @{expression.name}", source, expression.position)
         return _data_type(data_type, source)
     if isinstance(expression, ast.Literal):
-        if expression.value.startswith("'"):
+        if ast.is_text_literal(expression):
             return "TEXT"
         if expression.value.upper() == "NULL":
             raise TranspileError("Não é possível inferir o tipo de uma coluna NULL", source, 0)

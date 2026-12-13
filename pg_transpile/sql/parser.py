@@ -1,5 +1,7 @@
 """Recursive-descent parser for a small, explicit T-SQL subset."""
 
+import dataclasses
+
 from . import ast
 from .errors import TranspileError
 from .lexer import Token, TokenKind, tokenize
@@ -66,13 +68,20 @@ class Parser:
         if isinstance(definition, ast.ProcedureDefinition):
             for statement in ast.all_statements(definition.statements):
                 if isinstance(statement, ast.LOCKING_STATEMENTS):
-                    for join in statement.select.joins:
+                    select = statement.select
+                    for join in select.joins:
                         if join.kind == "LEFT" and join.table.update_lock:
                             self._fail_at(
                                 "UPDLOCK em tabela de LEFT JOIN não é suportado",
                                 join.table.name.position,
                             )
-                    allowed.update(id(table) for table in ast.locked_tables(statement.select))
+                    locked = ast.locked_tables(select)
+                    if locked and select.ctes:
+                        self._fail_at("UPDLOCK em SELECT com WITH não é suportado", locked[0].name.position)
+                    if locked and select.top is not None:
+                        # The lock would cover every matching row, not just the TOP ones.
+                        self._fail_at("UPDLOCK em SELECT com TOP não é suportado", locked[0].name.position)
+                    allowed.update(id(table) for table in locked)
         for node in ast.walk(definition):
             if isinstance(node, ast.TableReference) and node.update_lock and id(node) not in allowed:
                 self._fail_at(
@@ -707,7 +716,7 @@ class Parser:
                     if any(_assigns(item, name) for item in ast.all_statements((statement,))):
                         break
                     continue
-                if not (isinstance(value, ast.Literal) and value.value.startswith("'")):
+                if not ast.is_text_literal(value):
                     break
                 text = _unescape(value.value[1:-1])
                 data_type = self._variable_types.get(name)
@@ -775,12 +784,20 @@ class Parser:
         return statement
 
     def _parse_effects_reader(self, preceding: ast.Statement | None) -> ast.Expression:
-        """Parse an expression that may read effects of the preceding statement."""
+        """Parse an expression that may read effects of the preceding statement.
+
+        A read @@ROWCOUNT is recorded on the preceding statement itself, the
+        last one of the current block, so the converter captures its count."""
         self._effects_source = preceding
         try:
-            return self._parse_expression()
+            expression = self._parse_expression()
         finally:
             self._effects_source = None
+        if preceding is not None and any(isinstance(node, ast.RowCount) for node in ast.walk(expression)):
+            block = self._blocks[-1]
+            assert block[-1] is preceding  # _parse_block passes its last statement
+            block[-1] = dataclasses.replace(preceding, row_count_read=True)
+        return expression
 
     def _parse_conditional(self, preceding: ast.Statement | None = None) -> ast.Conditional:
         condition = self._parse_effects_reader(preceding)
@@ -1562,7 +1579,7 @@ class Parser:
         if data_type.name != "BIT":
             return
         known_type = self._known_type(expression)
-        if (isinstance(expression, ast.Literal) and expression.value.startswith("'")) or (
+        if ast.is_text_literal(expression) or (
             known_type is not None and known_type.name in _TEXT_TYPES
         ):
             self._fail_at(f"{keyword} de texto para BIT não é suportado", data_type.position)

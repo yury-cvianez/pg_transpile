@@ -1,5 +1,6 @@
 import unittest
 
+from pg_transpile.sql.parser import parse
 from pg_transpile.transpiler import TranspileError, read_source_object, transpile_sql
 
 
@@ -861,3 +862,35 @@ class FixedTextExecuteSqlTests(unittest.TestCase):
         for body, message in cases.items():
             with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
                 transpile_sql(procedure(body, "@a INT, @s NVARCHAR(100)"))
+
+
+class RowCountAndUpdateLockRulesTests(unittest.TestCase):
+    """The parser decides where @@ROWCOUNT is read and where UPDLOCK fits (ADR 0009)."""
+
+    def test_updlock_with_cte_or_top_points_at_the_locked_table(self):
+        cases = {
+            "WITH F AS (SELECT a FROM dbo.U) SELECT @v = a FROM dbo.T WITH (UPDLOCK);": "WITH",
+            "SELECT TOP 1 @v = a FROM dbo.T WITH (UPDLOCK) ORDER BY a;": "TOP",
+        }
+        for body, clause in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(
+                TranspileError, f"UPDLOCK em SELECT com {clause} não é suportado na posição \\d+ próximo a 'dbo.T"
+            ):
+                transpile_sql(procedure(body, "@v INT OUTPUT"))
+
+    def test_parser_marks_the_statement_whose_row_count_is_read(self):
+        definition = parse(
+            procedure(
+                "DELETE FROM dbo.T; SET @n = @@ROWCOUNT; "
+                "UPDATE dbo.T SET a = 1; IF @@ROWCOUNT = 0 SET @n = 0; "
+                "INSERT INTO dbo.T (a) VALUES (1);",
+                "@n INT OUTPUT",
+            )
+        )
+        marked = [
+            type(statement).__name__
+            for statement in definition.statements
+            if getattr(statement, "row_count_read", False)
+        ]
+
+        self.assertEqual(marked, ["Delete", "Update"])

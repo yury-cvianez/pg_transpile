@@ -96,10 +96,6 @@ def is_date_function(name: ast.Identifier) -> bool:
     return len(name.parts) == 1 and name.parts[0].upper() in DATE_FUNCTIONS
 
 
-def _is_string(argument: ast.Expression) -> bool:
-    return isinstance(argument, ast.Literal) and argument.value.startswith("'")
-
-
 def render_date_function(
     call: ast.FunctionCall, render: Render, source: str
 ) -> str:
@@ -116,7 +112,7 @@ def render_date_function(
     def render(argument: ast.Expression) -> str:  # a date argument
         # T-SQL reads a string date argument as DATETIME; in PostgreSQL an
         # untyped literal would be ambiguous between the date/time overloads.
-        if _is_string(argument):
+        if ast.is_text_literal(argument):
             return f"CAST({argument.value} AS TIMESTAMP)"
         return operand(argument)
     if name == "DATEADD":
@@ -157,7 +153,7 @@ def date_function_type(call: ast.FunctionCall, infer: Callable[[ast.Expression],
     """PostgreSQL type of a call whose name is in DATE_FUNCTIONS, as T-SQL types it."""
     name = call.name.parts[0].upper()
     if name == "DATEADD" and len(call.arguments) == 3:
-        return "TIMESTAMP" if _is_string(call.arguments[2]) else infer(call.arguments[2])
+        return "TIMESTAMP" if ast.is_text_literal(call.arguments[2]) else infer(call.arguments[2])
     if name in {"DATENAME", "FORMAT"}:
         return "TEXT"
     if name in {"DATEFROMPARTS", "EOMONTH"}:
@@ -228,7 +224,7 @@ def _format(call: ast.FunctionCall, render: Render, source: str) -> str:
     if len(call.arguments) == 3:
         raise TranspileError("FORMAT com cultura não é suportado", source, call.position)
     pattern = call.arguments[1]
-    if not (isinstance(pattern, ast.Literal) and pattern.value.startswith("'")):
+    if not ast.is_text_literal(pattern):
         raise TranspileError("FORMAT exige um padrão de data literal", source, call.position)
     translated = []
     for match in re.finditer(r"([A-Za-z])\1*|.", pattern.value[1:-1]):
