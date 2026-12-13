@@ -210,12 +210,14 @@ _ROUTINE_QUERY = (
     "AND proc.prokind = %s)"
 )
 # proargtypes holds input and INOUT types; OUT parameters are not part of it.
+# Function and Procedure share the key; aggregates and window functions are
+# not objects this migration creates, as before.
 _SIGNATURE_QUERY = (
     "SELECT proc.prokind FROM pg_catalog.pg_proc AS proc "
     "JOIN pg_catalog.pg_namespace AS target_schema "
     "ON target_schema.oid = proc.pronamespace "
     "WHERE target_schema.nspname = %s AND proc.proname = %s "
-    "AND proc.pronargs = %s "
+    "AND proc.prokind IN ('f', 'p') AND proc.pronargs = %s "
     "AND proc.proargtypes::text = pg_catalog.array_to_string(ARRAY("
     "SELECT pg_catalog.to_regtype(argument_type.type_name)::oid "
     "FROM unnest(%s::text[]) WITH ORDINALITY "

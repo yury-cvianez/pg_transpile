@@ -185,10 +185,24 @@ class _ConvertedObject:
     dependencies: tuple[_TargetDependency, ...]
 
 
+class _SourceDefinitions:
+    """Source definitions of one round, each read once: listing a Procedure
+    already reads it, and its migration reuses that read."""
+
+    def __init__(self, source: SourceCatalog) -> None:
+        self._source = source
+        self._read: dict[tuple[ObjectKind, str], str | None] = {}
+
+    def get(self, kind: ObjectKind, name: str) -> str | None:
+        if (kind, name) not in self._read:
+            self._read[kind, name] = _object_definition(self._source, kind, name)
+        return self._read[kind, name]
+
+
 def _migrate_batch(
     selected: dict[ObjectKind, tuple[str, ...]],
     source: SourceCatalog,
-    definitions: "_SourceDefinitions",
+    definitions: _SourceDefinitions,
     target: TargetCatalog,
     credentials: MigrationCredentials,
 ) -> dict[tuple[ObjectKind, str], ObjectMigrationResult]:
@@ -233,7 +247,7 @@ def _convert_object(
     kind: ObjectKind,
     name: str,
     source: SourceCatalog,
-    definitions: "_SourceDefinitions",
+    definitions: _SourceDefinitions,
     target: TargetCatalog,
     credentials: MigrationCredentials,
 ) -> ObjectMigrationResult | _ConvertedObject:
@@ -306,20 +320,6 @@ def _convert_object(
             )
         ),
     )
-
-
-class _SourceDefinitions:
-    """Source definitions of one round, each read once: listing a Procedure
-    already reads it, and its migration reuses that read."""
-
-    def __init__(self, source: SourceCatalog) -> None:
-        self._source = source
-        self._read: dict[tuple[ObjectKind, str], str | None] = {}
-
-    def get(self, kind: ObjectKind, name: str) -> str | None:
-        if (kind, name) not in self._read:
-            self._read[kind, name] = _object_definition(self._source, kind, name)
-        return self._read[kind, name]
 
 
 def _read_source_object(

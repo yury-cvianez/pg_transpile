@@ -185,7 +185,7 @@ class CatalogAdapterTests(unittest.TestCase):
                 target = PostgresTarget(FakeConnection(cursor), credentials)
 
                 self.assertIs(target.existing_kind(ObjectKind.FUNCTION, "ReadValue", ("INTEGER",)), expected)
-                self.assertNotIn("proc.prokind =", cursor.query)
+                self.assertIn("proc.prokind IN ('f', 'p')", cursor.query)
                 self.assertIn("proc.proargtypes::text", cursor.query)
                 self.assertEqual(cursor.parameters, ("app", "ReadValue", 1, ["INTEGER"]))
                 self.assertTrue(cursor.closed)

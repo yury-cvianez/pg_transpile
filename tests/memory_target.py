@@ -68,7 +68,10 @@ class MemoryTarget:
         for text, error in self.failures.items():
             if text in sql:
                 raise error
-        kind_text, schema, name = _CREATED.search(sql).groups()
+        created = _CREATED.search(sql)
+        if created is None:
+            raise ValueError(f"MemoryTarget não reconhece o CREATE: {sql[:60]!r}")
+        kind_text, schema, name = created.groups()
         kind = ObjectKind[kind_text]
         if kind is ObjectKind.VIEW:
             self.add_view(name, schema)
