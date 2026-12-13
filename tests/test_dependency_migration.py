@@ -84,7 +84,7 @@ class MemoryConnector:
 
 
 class SelectAll:
-    def select(self, _kind, names):
+    def select(self, _kind, names, existing_count=0):
         return names
 
 

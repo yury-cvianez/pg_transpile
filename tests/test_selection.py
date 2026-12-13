@@ -5,15 +5,33 @@ from pg_transpile.migration_run import ObjectKind
 from pg_transpile.selection import ConsoleSelector
 
 
-def select(names, responses, size=(100, 30)):
+def select(names, responses, size=(100, 30), existing_count=0):
     responses = iter(responses)
     output = StringIO()
     selector = ConsoleSelector(lambda _prompt: next(responses), output, terminal_size=lambda: size)
-    return selector.select(ObjectKind.PROCEDURE, names), output.getvalue()
+    return selector.select(ObjectKind.PROCEDURE, names, existing_count), output.getvalue()
 
 
 class ConsoleSelectorTests(unittest.TestCase):
     names = ("usp_Fechamento", "usp_ValidarPedido", "usp_FechamentoMensal", "usp_Clientes")
+
+    def test_reports_objects_omitted_because_they_exist_in_the_destination(self):
+        selected, output = select(self.names, ("1", ""), existing_count=3)
+
+        self.assertEqual(selected, ("usp_Fechamento",))
+        self.assertIn("3 já existem no destino e não são listadas", output)
+
+    def test_lists_normally_when_nothing_exists_in_the_destination(self):
+        _selected, output = select(self.names, ("",))
+
+        self.assertNotIn("já exist", output)
+
+    def test_all_existing_ends_without_a_prompt(self):
+        selected, output = select((), (), existing_count=2)
+
+        self.assertEqual(selected, ())
+        self.assertIn("Todas as 2 Procedures já existem no destino.", output)
+        self.assertIn("A única Procedure já existe no destino.", select((), (), existing_count=1)[1])
 
     def test_filter_then_mark_all_visible_selects_only_matching_names(self):
         selected, output = select(self.names, ("/fECHA", "*", "/", ""))

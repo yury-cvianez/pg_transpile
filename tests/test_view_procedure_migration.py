@@ -128,12 +128,16 @@ class MemoryConnector:
 
 
 class SelectAll:
-    def select(self, _kind, names):
+    def __init__(self):
+        self.calls = []
+
+    def select(self, kind, names, existing_count=0):
+        self.calls.append((kind, tuple(names), existing_count))
         return names
 
 
 class SelectProcedures:
-    def select(self, kind, names):
+    def select(self, kind, names, existing_count=0):
         return names if kind is ObjectKind.PROCEDURE else ()
 
 
@@ -170,19 +174,31 @@ class ViewProcedureMigrationTests(unittest.TestCase):
     def test_migrates_selected_views_and_procedures_independently(self):
         source = MemorySource()
         target = MemoryTarget()
+        selector = SelectAll()
         result = MigrationRun(
             self.credentials_path,
             MemoryConnector(source, target),
-            SelectAll(),
+            selector,
         ).execute()
 
+        # Objects already in the destination are not offered for selection.
+        self.assertEqual(
+            selector.calls,
+            [
+                (ObjectKind.VIEW, ("unsupported_view", "db_error_view", "good_view"), 1),
+                (
+                    ObjectKind.PROCEDURE,
+                    ("unsupported_proc", "db_error_proc", "good_proc", "overloaded_proc"),
+                    1,
+                ),
+            ],
+        )
         self.assertEqual(
             {item.name: item.status for item in result.view_migrations},
             {
                 "unsupported_view": MigrationStatus.FAILED,
                 "db_error_view": MigrationStatus.FAILED,
                 "good_view": MigrationStatus.CREATED,
-                "already_view": MigrationStatus.SKIPPED,
             },
         )
         self.assertEqual(
@@ -191,20 +207,25 @@ class ViewProcedureMigrationTests(unittest.TestCase):
                 "unsupported_proc": MigrationStatus.FAILED,
                 "db_error_proc": MigrationStatus.FAILED,
                 "good_proc": MigrationStatus.CREATED,
-                "already_proc": MigrationStatus.SKIPPED,
                 "overloaded_proc": MigrationStatus.CREATED,
             },
         )
+        # A View exists by name, without reading its definition; a
+        # Procedure's Objeto de destino is only known from its definition
+        # (ADR 0005), so the listing reads every Procedure.
+        listed_procedures = [
+            (ObjectKind.PROCEDURE, name) for name in source.list_objects(ObjectKind.PROCEDURE)
+        ]
         self.assertEqual(
             source.reads,
             [
+                *listed_procedures,
                 (ObjectKind.VIEW, "unsupported_view"),
                 (ObjectKind.VIEW, "db_error_view"),
                 (ObjectKind.VIEW, "good_view"),
                 (ObjectKind.PROCEDURE, "unsupported_proc"),
                 (ObjectKind.PROCEDURE, "db_error_proc"),
                 (ObjectKind.PROCEDURE, "good_proc"),
-                (ObjectKind.PROCEDURE, "already_proc"),
                 (ObjectKind.PROCEDURE, "overloaded_proc"),
             ],
         )
@@ -275,19 +296,71 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         )
         self.assertFalse(any('"result_proc"' in sql for sql in target.created_procedures))
 
-    def test_skips_when_routine_of_other_kind_holds_the_signature(self):
+    def test_hides_procedure_whose_signature_is_held_by_routine_of_other_kind(self):
         # Function and Procedure share pg_proc: a Procedure left by an earlier
-        # conversion blocks CREATE FUNCTION with the same argument types.
+        # conversion holds the signature of the Function it now becomes.
         source = ResultMemorySource()
+        source.definitions[ObjectKind.PROCEDURE]["broken_proc"] = "CREATE PROCEDURE dbo.broken_proc AS"
+        source.list_objects = lambda kind: (
+            ("result_proc", "no_result_proc", "broken_proc") if kind is ObjectKind.PROCEDURE else ()
+        )
         target = MemoryTarget()
         target.procedure_exists = lambda name, types: (name, types) == ("result_proc", ("INTEGER",))
-        target.function_exists = lambda name, types=None: (name, types) == ("no_result_proc", ())
+        selector = SelectAll()
 
         result = MigrationRun(
             self.credentials_path,
             MemoryConnector(source, target),
-            SelectProcedures(),
+            selector,
         ).execute()
+
+        # An unreadable definition stays listed, so its failure is reported.
+        self.assertEqual(
+            selector.calls[-1], (ObjectKind.PROCEDURE, ("no_result_proc", "broken_proc"), 1)
+        )
+        outcomes = {item.name: item.status for item in result.procedure_migrations}
+        self.assertEqual(
+            outcomes,
+            {"no_result_proc": MigrationStatus.CREATED, "broken_proc": MigrationStatus.FAILED},
+        )
+
+    def test_all_existing_objects_are_reported_without_selection(self):
+        source = ResultMemorySource()
+        target = MemoryTarget()
+        target.procedure_exists = lambda _name, _types: True
+        selector = SelectAll()
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            selector,
+        ).execute((ObjectKind.PROCEDURE,))
+
+        self.assertEqual(selector.calls, [(ObjectKind.PROCEDURE, (), 2)])
+        self.assertEqual(result.procedure_migrations, ())
+
+    def test_skips_when_routine_of_other_kind_appears_after_the_listing(self):
+        # Created between the listing and the migration: still not replaced.
+        source = ResultMemorySource()
+        target = MemoryTarget()
+        listed = []
+        selector = SelectAll()
+        select = selector.select
+        selector.select = lambda *args: (listed.append(True), select(*args))[1]
+        target.procedure_exists = lambda name, types: bool(listed) and (name, types) == (
+            "result_proc",
+            ("INTEGER",),
+        )
+        target.function_exists = lambda name, types=None: bool(listed) and (name, types) == (
+            "no_result_proc",
+            (),
+        )
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            selector,
+        ).execute((ObjectKind.PROCEDURE,))
 
         outcomes = {item.name: item for item in result.procedure_migrations}
         # The existing routine is reported with its own kind.
@@ -356,10 +429,10 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         self.assertIn("✘ Procedure db_error_proc\n    procedure creation failed", output.getvalue())
         self.assertIn('      CREATE PROCEDURE "app"."db_error_proc"', output.getvalue())
         self.assertIn("✔ good_view         criada", output.getvalue())
-        self.assertIn("↷ already_view      já existe no destino; não foi substituída", output.getvalue())
+        self.assertNotIn("already_view", output.getvalue())
         self.assertIn("✔ good_proc         criada", output.getvalue())
         self.assertIn("✔ overloaded_proc   criada", output.getvalue())
-        self.assertIn("Total: 3 criadas · 2 já existiam · 4 falhas", output.getvalue())
+        self.assertIn("Total: 3 criadas · 0 já existiam · 4 falhas", output.getvalue())
         self.assertEqual(error_output.getvalue(), "")
         self.assertEqual(len(target.created_views), 1)
         self.assertEqual(len(target.created_procedures), 2)

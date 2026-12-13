@@ -38,14 +38,32 @@ class ConsoleSelector:
         self._style = Style.for_stream(self._output)
         self._terminal_size = terminal_size or (lambda: tuple(shutil.get_terminal_size()))
 
-    def select(self, kind: ObjectKind, names: Sequence[str]) -> tuple[str, ...]:
+    def select(
+        self, kind: ObjectKind, names: Sequence[str], existing_count: int = 0
+    ) -> tuple[str, ...]:
+        """Choose among ``names``; ``existing_count`` more already exist in
+        the destination and are only counted."""
         style = self._style
         if not names:
-            self._print(style.dim(f"\nNenhuma {kind.value} encontrada."))
+            if existing_count == 1:
+                self._print(style.dim(f"\nA única {kind.value} já existe no destino."))
+            elif existing_count:
+                self._print(
+                    style.dim(f"\nTodas as {existing_count} {kind.value}s já existem no destino.")
+                )
+            else:
+                self._print(style.dim(f"\nNenhuma {kind.value} encontrada."))
             return ()
 
         state = _SelectionState(names)
         self._render(kind, state)
+        if existing_count:
+            self._print(
+                style.yellow(
+                    f"  {existing_count} já {'existem' if existing_count != 1 else 'existe'} "
+                    f"no destino e não {'são listadas' if existing_count != 1 else 'é listada'}."
+                )
+            )
         self._print_help()
         while True:
             response = self._input(_PROMPT).strip()

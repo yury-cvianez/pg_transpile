@@ -56,7 +56,7 @@ class MemoryConnector:
 
 
 class SelectFunctions:
-    def select(self, kind, names):
+    def select(self, kind, names, existing_count=0):
         if kind is ObjectKind.FUNCTION:
             return names
         return ()
@@ -92,7 +92,7 @@ class FunctionMigrationTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
-    def test_migrates_supported_functions_skips_existing_and_continues_after_failures(self):
+    def test_migrates_supported_functions_omits_existing_and_continues_after_failures(self):
         source = MemorySource(
             {
                 "unsupported": "CREATE FUNCTION dbo.Unsupported() RETURNS CURSOR AS BEGIN RETURN 1; END",
@@ -114,7 +114,6 @@ class FunctionMigrationTests(unittest.TestCase):
                 "unsupported": FunctionMigrationStatus.FAILED,
                 "db_error": FunctionMigrationStatus.FAILED,
                 "good": FunctionMigrationStatus.CREATED,
-                "already": FunctionMigrationStatus.SKIPPED,
             },
         )
         self.assertEqual(source.read_names, ["unsupported", "db_error", "good"])

@@ -59,13 +59,13 @@ class FakeTarget:
         if self.validation_error:
             raise self.validation_error
 
-    def function_exists(self, _name):
+    def function_exists(self, _name, _argument_types=None):
         return False
 
     def view_exists(self, _name):
         return False
 
-    def procedure_exists(self, _name):
+    def procedure_exists(self, _name, _argument_types):
         return False
 
     def create_function(self, sql):
@@ -99,7 +99,7 @@ class FakeSelector:
         self.selections = selections
         self.calls = []
 
-    def select(self, kind, names):
+    def select(self, kind, names, existing_count=0):
         self.calls.append((kind, tuple(names)))
         return self.selections.get(kind, ())
 
@@ -382,7 +382,7 @@ class InteractiveSessionTests(unittest.TestCase):
 
     def test_timeout_during_selection_ends_the_session(self):
         class IdleSelector:
-            def select(self, _kind, _names):
+            def select(self, _kind, _names, existing_count=0):
                 raise InputTimeout
 
         exit_code = main(

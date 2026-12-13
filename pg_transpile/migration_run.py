@@ -7,7 +7,7 @@ from typing import ContextManager, Protocol, Sequence
 
 from .credentials import MigrationCredentials, load_credentials
 from .errors import MigrationError
-from .transpiler import DependencyKind, ObjectKind, read_source_object
+from .transpiler import DependencyKind, ObjectKind, SourceObject, read_source_object
 
 
 @dataclass(frozen=True)
@@ -89,7 +89,12 @@ class DatabaseConnector(Protocol):
 
 
 class ObjectSelector(Protocol):
-    def select(self, kind: ObjectKind, names: Sequence[str]) -> Sequence[str]: ...
+    def select(
+        self, kind: ObjectKind, names: Sequence[str], existing_count: int = 0
+    ) -> Sequence[str]:
+        """Choose among ``names``; ``existing_count`` more were left out
+        because they already exist in the destination."""
+        ...
 
 
 class MigrationRun:
@@ -114,8 +119,17 @@ class MigrationRun:
             selected: dict[ObjectKind, tuple[str, ...]] = {kind: () for kind in _KINDS}
             for kind in _KINDS if kinds is None else kinds:
                 names = tuple(source.list_objects(kind))
-                choices = tuple(self._selector.select(kind, names)) if names else ()
-                _validate_selection(kind, names, choices)
+                # Existing objects are not replaced (ADR 0001): only the
+                # others are offered.
+                pending = tuple(
+                    name for name in names if not _exists_in_target(kind, name, source, target)
+                )
+                choices = (
+                    tuple(self._selector.select(kind, pending, len(names) - len(pending)))
+                    if names
+                    else ()
+                )
+                _validate_selection(kind, pending, choices)
                 selected[kind] = choices
             results = _migrate_batch(selected, source, target, credentials)
 
@@ -231,17 +245,11 @@ def _convert_object(
             raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
         target_kind = source_object.target_kind
         if kind is ObjectKind.PROCEDURE:
-            # Function and Procedure share pg_proc: one of the other kind with
-            # the same argument types (an earlier conversion) also holds the
-            # signature, and is reported with its own kind.
-            other_kind = (
-                ObjectKind.FUNCTION if target_kind is ObjectKind.PROCEDURE else ObjectKind.PROCEDURE
-            )
-            for existing_kind in (target_kind, other_kind):
-                if _object_exists(target, existing_kind, name, source_object.target_argument_types):
-                    return ObjectMigrationResult(
-                        name, MigrationStatus.SKIPPED, target_kind=existing_kind
-                    )
+            existing_kind = _existing_routine_kind(target, name, source_object)
+            if existing_kind is not None:
+                return ObjectMigrationResult(
+                    name, MigrationStatus.SKIPPED, target_kind=existing_kind
+                )
         other_databases = [
             dependency
             for dependency in source_object.dependencies
@@ -290,6 +298,40 @@ def _convert_object(
             )
         ),
     )
+
+
+def _exists_in_target(
+    kind: ObjectKind, name: str, source: SourceCatalog, target: TargetCatalog
+) -> bool:
+    """Whether the object's Objeto de destino exists, as _convert_object decides."""
+    if kind is not ObjectKind.PROCEDURE:
+        return _object_exists(target, kind, name)
+    try:
+        source_object = read_source_object(_object_definition(source, kind, name) or "")
+    except Exception:
+        return False  # listed, so the migration reports the failure
+    return (
+        source_object.source_kind is kind
+        and _existing_routine_kind(target, name, source_object) is not None
+    )
+
+
+def _existing_routine_kind(
+    target: TargetCatalog, name: str, source_object: SourceObject
+) -> ObjectKind | None:
+    """The kind of the routine holding the Objeto de destino's signature.
+
+    Function and Procedure share pg_proc: one of the other kind with the same
+    argument types (an earlier conversion, ADR 0005) also holds it.
+    """
+    target_kind = source_object.target_kind
+    other_kind = (
+        ObjectKind.FUNCTION if target_kind is ObjectKind.PROCEDURE else ObjectKind.PROCEDURE
+    )
+    for kind in (target_kind, other_kind):
+        if _object_exists(target, kind, name, source_object.target_argument_types):
+            return kind
+    return None
 
 
 def _dependency_order(items: list[_ConvertedObject]) -> list[_ConvertedObject]:
