@@ -1,6 +1,6 @@
 import unittest
 
-from pg_transpile.transpiler import TranspileError, transpile_sql
+from pg_transpile.transpiler import TranspileError, read_source_object, transpile_sql
 
 
 def procedure(body: str, parameters: str = "") -> str:
@@ -702,6 +702,26 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('        SELECT DISTINCT "a" AS "__value_1"\n', converted)
         self.assertIn('"p"."n" := "__locals"."__assignment_row"."__value_1";', converted)
         self.assertNotIn("REFCURSOR", converted)
+
+    def test_assignment_select_after_with(self):
+        source = procedure(
+            ";WITH F AS (SELECT a FROM dbo.T) SELECT @n = COUNT(*) FROM F;", "@n INT OUTPUT"
+        )
+        converted = transpile_sql(source)
+
+        self.assertIn('WITH "F" AS (', converted)
+        self.assertIn('SELECT count(*) AS "__value_1"', converted)
+        self.assertIn('"p"."n" := "__locals"."__assignment_row"."__value_1";', converted)
+        self.assertNotIn("REFCURSOR", converted)
+        self.assertEqual(
+            [dependency.name for dependency in read_source_object(source).dependencies], ["T"]
+        )
+
+    def test_assignment_select_after_with_rejects_reading_its_own_variable(self):
+        with self.assertRaisesRegex(TranspileError, "lê a própria variável @n"):
+            transpile_sql(
+                procedure("WITH F AS (SELECT a FROM dbo.T) SELECT @n = @n + a FROM F;", "@n INT OUTPUT")
+            )
 
     def test_convert_to_integer_truncates_like_sql_server(self):
         converted = transpile_sql(procedure("SET @n = CONVERT(INT, @d);", "@n INT OUTPUT, @d DECIMAL(5, 2)"))

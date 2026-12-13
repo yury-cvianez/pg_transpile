@@ -309,15 +309,22 @@ class Parser:
                 )
             self._expect(";")
             return ast.DropTable(table, if_exists)
+        ctes: list[ast.CommonTableExpression] = []
+        if self._match("WITH"):
+            ctes = self._parse_ctes(allow_order_by=True)
+            if self._match("UPDATE"):
+                return self._parse_update(tuple(ctes))
+            if self._current().text.upper() not in {"SELECT", "INSERT"}:
+                self._fail("WITH só é suportado antes de SELECT, INSERT ou UPDATE")
         offset = 2 if self._peek(1).text.upper() == "DISTINCT" else 1
         offset += self._top_clause_length(offset)
         if (
-            keyword == "SELECT"
+            self._current().text.upper() == "SELECT"
             and self._peek(offset).kind is TokenKind.PARAMETER
             and self._peek(offset + 1).text == "="
         ):
             targets: list[ast.ParameterReference] = []
-            query = self._parse_select(allow_order_by=True, assignment_targets=targets)
+            query = self._parse_select(allow_order_by=True, assignment_targets=targets, ctes=ctes)
             self._expect(";")
             target_names = {target.name.casefold() for target in targets}
             for item in query.items:
@@ -331,13 +338,6 @@ class Parser:
                         reference.position,
                     )
             return ast.SelectAssignment(tuple(targets), query)
-        ctes: list[ast.CommonTableExpression] = []
-        if self._match("WITH"):
-            ctes = self._parse_ctes(allow_order_by=True)
-            if self._match("UPDATE"):
-                return self._parse_update(tuple(ctes))
-            if self._current().text.upper() not in {"SELECT", "INSERT"}:
-                self._fail("WITH só é suportado antes de SELECT, INSERT ou UPDATE")
         if self._current().text.upper() == "SELECT":
             into: list[ast.Identifier] = []
             query = self._parse_select(allow_order_by=True, into_targets=into, ctes=ctes)
