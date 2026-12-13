@@ -8,7 +8,7 @@ A run goes through these steps, in order:
 
 1. **Credentials.** Reads the JSON file with the source (SQL Server) and target (PostgreSQL) connections and schemas.
 2. **Validation.** Checks SQL Server 2022, PostgreSQL 17 or 18, the source schema, and the existing target schema with `USAGE` and `CREATE` privileges. Any failure stops the run before selection. Source queries wait at most 30 seconds for a lock (`SET LOCK_TIMEOUT`): an open transaction with uncommitted DDL in another session (for example an editor in manual-commit mode) locks the catalog, and the run fails asking for a `COMMIT` or `ROLLBACK` in that session instead of waiting forever.
-3. **Selection.** Lists the source schema's Functions, Views, and Procedures, in that order, and the operator marks what to migrate (see [Selecting objects](#selecting-objects)).
+3. **Selection.** Lists the source schema's Functions, Views, and Procedures, in that order, and the operator marks what to migrate (see [Terminal session](#terminal-session)).
 4. **Read and convert.** Each selected object's definition is read and transpiled: lexer → parser (syntax tree) → PostgreSQL converter. The transpiler also decides the target object: a Procedure with a result `SELECT` becomes a Function; without one it stays a Procedure (docs/adr/0005). A conversion failure marks only that object as failed; a partial conversion is never created.
 5. **Skip existing objects.** An object already present in the target (same kind, name, and argument types) is not replaced.
 6. **Dependency order.** Selected objects are created after the selected objects they reference; without a dependency between them, selection order is kept.
@@ -54,27 +54,138 @@ Run:
 python -m pg_transpile --credentials /path/to/credentials.json
 ```
 
-### Selecting objects
+## Terminal session
 
-Each non-empty list (Functions, then Views, then Procedures) is shown in columns that fit the terminal, split into pages when it does not fit, with `[x]` beside the marked objects. Object numbers are positions in the full list and stay the same under a filter. Commands, one per line:
+A run is one interactive session. The excerpts below are real output of the tool (from a run against test doubles), lightly trimmed where marked `…`.
 
-- `1,3` or `1-3` marks objects; `-1,3` unmarks them. Numbers refer to the full list, so they also reach objects hidden by the filter.
-- `*` marks every object matching the current filter; `-*` unmarks them.
-- `/texto` filters by name (case-insensitive substring); `/` clears the filter.
-- `>` and `<` move to the next and previous page; `?` shows the commands.
-- Enter confirms the marked objects (none if nothing is marked).
-
-Selected objects keep the order of the list. Colors are used only in an interactive terminal and are turned off by `NO_COLOR`.
-
-### Migrating more in the same session
-
-After the report the session stays open and asks for the next kind to migrate:
-
-```
-Migrar mais (view, function, procedure; sair encerra): view
+```mermaid
+flowchart LR
+    A[Connect and validate] --> B[Select Functions] --> C[Select Views] --> D[Select Procedures]
+    D --> E[Convert, order by dependency, create] --> F[Report]
+    F --> G{Migrar mais?}
+    G -- "view / function / procedure" --> H[Select that kind again] --> E
+    G -- "sair · Ctrl+D · 20 min idle" --> I([End: exit 0, or 1 if any object failed])
 ```
 
-Typing `view`, `function` or `procedure` (any case; plural also accepted) shows that kind's list again, with the objects re-read from the source, then migrates the selection. Each round opens and closes its own connections, so an idle session holds none. The session ends on `sair`, at end of input (Ctrl+D), or after 20 minutes without a typed line at any prompt (on a POSIX terminal; on Windows and with piped input there is no time limit). The exit code is 1 if any round had a failure, otherwise 0. Ctrl+C during a selection still cancels with code 130.
+### 1. Start
+
+```text
+$ python -m pg_transpile --credentials credentials.json
+pg_transpile · SQL Server → PostgreSQL
+Conectando e validando origem e destino…
+```
+
+Any validation failure (versions, schemas, privileges, credentials) ends here with `✘ Erro: …` and exit code 1, before anything is listed.
+
+### 2. Selecting objects
+
+Functions, then Views, then Procedures. Each list shows **only the objects that do not exist in the target yet**; the ones already there are counted below the list. Objects are marked over several commands and Enter confirms:
+
+```text
+Functions disponíveis (4) · 0 selecionadas
+  1 [ ] fn_CalcularDesconto
+  2 [ ] fn_FormatarCodigo
+  3 [ ] fn_IdadeCliente
+  4 [ ] fn_ProximoDiaUtil
+  1 já existe no destino e não é listada.
+  1,3 ou 1-3 marca · -1,3 desmarca · * / -* marca/desmarca todas do filtro ·
+  /texto filtra · / limpa o filtro · > < muda de página · Enter conclui
+Comando (? ajuda, Enter conclui): /cliente           ◄ filter by name
+
+Functions disponíveis (4) · 0 selecionadas · filtro 'cliente' (1)
+  3 [ ] fn_IdadeCliente                              ◄ keeps its number from the full list
+Comando (? ajuda, Enter conclui): 3
+
+Functions disponíveis (4) · 1 selecionada · filtro 'cliente' (1)
+  3 [x] fn_IdadeCliente
+Comando (? ajuda, Enter conclui): /                  ◄ clear the filter
+
+Functions disponíveis (4) · 1 selecionada
+  1 [ ] fn_CalcularDesconto
+  2 [ ] fn_FormatarCodigo
+  3 [x] fn_IdadeCliente
+  4 [ ] fn_ProximoDiaUtil
+Comando (? ajuda, Enter conclui): 1
+…
+Comando (? ajuda, Enter conclui):                    ◄ Enter confirms
+  → 2 selecionadas
+```
+
+When every object of a kind is already in the target, the list is skipped with `Todas as 3 Views já existem no destino.`; Enter with nothing marked selects none of that kind.
+
+| Command | Effect |
+| --- | --- |
+| `1,3` · `1-3` | Mark objects. Numbers are positions in the full list, so they also reach objects hidden by the filter. |
+| `-1,3` · `-1-3` | Unmark objects. |
+| `*` · `-*` | Mark / unmark every object matching the current filter. |
+| `/texto` · `/` | Filter by name (case-insensitive substring) / clear the filter. |
+| `>` · `<` | Next / previous page, when the list does not fit the terminal. |
+| `?` | Show the commands. |
+| Enter | Confirm the marked objects. |
+| Ctrl+C | Cancel the run (exit code 130). |
+
+Lists are laid out in columns that fit the terminal width and split into pages that fit its height. Selected objects keep the order of the list.
+
+### 3. Report
+
+After the three lists, the selected objects are converted and created, and the report groups them by kind:
+
+```text
+Seleção
+  Functions   fn_CalcularDesconto, fn_IdadeCliente
+  Views       vw_PedidosAbertos, vw_TopProdutos
+  Procedures  nenhuma
+
+Resultado
+  Functions
+    ✔ fn_CalcularDesconto  criada
+    ✔ fn_IdadeCliente      criada
+  Views
+    ✔ vw_PedidosAbertos    criada
+    ✘ vw_TopProdutos       falhou
+
+Falhas (1)
+  ✘ View vw_TopProdutos
+    TOP PERCENT só é suportado como TOP 100 PERCENT na posição 41 próximo a 'TOP 10 PERCENT Id FROM d'.
+
+Total: 3 criadas · 0 já existiam · 1 falha
+```
+
+| Mark | Meaning |
+| --- | --- |
+| `✔ criada` | Created in the target. `criada como Function` when a Procedure became a Function (docs/adr/0005). |
+| `↷ já existe no destino; não foi substituída` | Already in the target (same kind, name and argument types); left untouched (docs/adr/0001). |
+| `✘ falhou` | Not created. `Falhas` gives the reason: a conversion error with its source position, the pending references of a missing Dependência, or PostgreSQL's error followed by the converted SQL. |
+
+A conversion error points at the SQL Server definition (`na posição 41 próximo a '…'`); one failure never stops the other objects.
+
+### 4. Migrating more in the same session
+
+After the report the session stays open:
+
+```text
+Migrar mais (view, function, procedure; sair encerra): procedure
+
+Procedures disponíveis (1) · 0 selecionadas
+  1 [ ] usp_CancelarPedido
+  …
+Comando (? ajuda, Enter conclui): 1
+…
+  → 1 selecionada
+
+Resultado
+  Procedures
+    ✔ usp_CancelarPedido  criada
+
+Total: 1 criada · 0 já existiam · 0 falhas
+
+Migrar mais (view, function, procedure; sair encerra): sair
+Sessão encerrada.
+```
+
+Typing `view`, `function` or `procedure` (any case; plural also accepted) shows that kind's list again, with the objects re-read from the source, then migrates the selection. Each round opens and closes its own connections, so an idle session holds none. The session ends on `sair`, at end of input (Ctrl+D), or after 20 minutes without a typed line at any prompt (on a POSIX terminal; on Windows and with piped input there is no time limit). The exit code is 1 if any round had a failure, otherwise 0.
+
+In an interactive terminal the output is colored (numbers in cyan, `[x]` and `✔` in green, `↷` and the existing-object notes in yellow, `✘` and failures in red); colors are off when the output is not a terminal or `NO_COLOR` is set.
 
 ## Restrictions and cautions
 
