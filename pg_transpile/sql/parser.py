@@ -33,6 +33,8 @@ class Parser:
         self._catch_depth = 0
         self._try_depth = 0
         self._variable_types: dict[str, ast.DataType] = {}  # declared so far
+        # Statements parsed so far in each enclosing block, innermost last.
+        self._blocks: list[list[ast.Statement]] = []
 
     def parse(self) -> ast.Definition:
         definition = None
@@ -136,12 +138,16 @@ class Parser:
     def _parse_block(self) -> list[ast.Statement]:
         """Parse statements up to END, each knowing the statement before it."""
         statements: list[ast.Statement] = []
-        while True:
-            while self._match(";"):  # empty statement, as in ";WITH"
-                pass
-            if self._current().text.upper() == "END":
-                return statements
-            statements.append(self._parse_statement(statements[-1] if statements else None))
+        self._blocks.append(statements)
+        try:
+            while True:
+                while self._match(";"):  # empty statement, as in ";WITH"
+                    pass
+                if self._current().text.upper() == "END":
+                    return statements
+                statements.append(self._parse_statement(statements[-1] if statements else None))
+        finally:
+            self._blocks.pop()
 
     def _parse_statement(self, preceding: ast.Statement | None = None) -> ast.Statement:
         keyword = self._current().text.upper()
@@ -614,14 +620,14 @@ class Parser:
         self._fetch_seen = True
         return ast.Fetch(declared.name, tuple(targets))
 
-    def _parse_execute(self) -> ast.Execute:
+    def _parse_execute(self) -> ast.Statement:
         if self._current().kind is TokenKind.PARAMETER:
             self._fail("EXEC com status de retorno não é suportado")
         if self._current().text == "(":
             self._fail("SQL dinâmico com EXEC não é suportado")
         procedure = self._parse_identifier()
         if procedure.parts[-1].casefold() == "sp_executesql":
-            self._fail_at("SQL dinâmico com sp_executesql não é suportado", procedure.position)
+            return self._parse_execute_sql(procedure.position)
         arguments: list[ast.ExecuteArgument] = []
         while self._current().text not in {";", ""} and self._current().text.upper() != "END":
             if arguments:
@@ -642,6 +648,131 @@ class Parser:
             arguments.append(ast.ExecuteArgument(value, name, output))
         self._match(";")
         return ast.Execute(procedure, tuple(arguments))
+
+    def _parse_execute_sql(self, position: int) -> ast.Statement:
+        """EXEC sp_executesql of a fixed text: its single INSERT, UPDATE or
+        DELETE, with each parameter bound to the variable of the same name
+        and type (ADR 0013)."""
+        text = self._fixed_sql_text(position)
+        parameters: dict[str, ast.DataType] = {}
+        if self._match(","):
+            definition = self._expect_kind(
+                TokenKind.STRING, "Parâmetros do sp_executesql devem ser um literal"
+            )
+            parameters = self._dynamic_sql_parameters(_unescape(definition.text), position)
+        names = list(parameters)
+        bound: set[str] = set()
+        while self._match(","):
+            start = self._current()
+            name = None
+            if start.kind is TokenKind.PARAMETER and self._peek(1).text == "=":
+                name = self._advance().text.casefold()
+                self._advance()
+            elif len(bound) < len(names):
+                name = names[len(bound)]  # positional, in declaration order
+            value = self._parse_expression()
+            if self._parse_output_mode():
+                self._fail("Parâmetro OUTPUT em sp_executesql não é suportado", start)
+            # The text reads the variable itself: same name, and same type so
+            # the conversion to the parameter changes nothing.
+            if (
+                name not in parameters
+                or name in bound
+                or not isinstance(value, ast.ParameterReference)
+                or value.name.casefold() != name
+            ):
+                self._fail("Parâmetro de sp_executesql deve receber a variável de mesmo nome", start)
+            known = self._variable_types.get(name)
+            declared = parameters[name]
+            if known is None or (known.name, known.arguments) != (declared.name, declared.arguments):
+                self._fail(f"Parâmetro @{value.name} de sp_executesql deve ter o mesmo tipo da variável", start)
+            bound.add(name)
+        self._match(";")
+        for name in names:
+            if name not in bound:
+                self._fail_at(f"Parâmetro @{name} de sp_executesql não recebe valor", position)
+        return self._dynamic_sql_statement(text, parameters, position)
+
+    def _fixed_sql_text(self, position: int) -> str:
+        """The text of a literal, or of a variable whose last assignment in
+        the current block is a literal and that nothing assigns after it."""
+        token = self._advance()
+        if token.kind is TokenKind.STRING:
+            return _unescape(token.text)
+        if token.kind is TokenKind.PARAMETER and self._blocks:
+            name = token.text.casefold()
+            for statement in reversed(self._blocks[-1]):
+                value = _direct_assignment(statement, name)
+                if value is None:
+                    if any(_assigns(item, name) for item in ast.all_statements((statement,))):
+                        break
+                    continue
+                if not (isinstance(value, ast.Literal) and value.value.startswith("'")):
+                    break
+                text = _unescape(value.value[1:-1])
+                data_type = self._variable_types.get(name)
+                if data_type is not None and data_type.arguments and len(text) > data_type.arguments[0]:
+                    # SQL Server would truncate the text when assigning it.
+                    self._fail_at(f"Texto do SQL dinâmico não cabe em @{token.text}", position)
+                return text
+        self._fail_at(
+            "SQL dinâmico com sp_executesql só é suportado com texto fixo: um literal, ou "
+            "variável atribuída com um literal no mesmo bloco e sem outra atribuição até o EXEC",
+            position,
+        )
+
+    def _dynamic_sql_parameters(self, text: str, position: int) -> dict[str, ast.DataType]:
+        parameters: dict[str, ast.DataType] = {}
+        try:
+            inner = Parser(text)
+            while True:
+                name = inner._expect_kind(TokenKind.PARAMETER, "Esperado parâmetro")
+                data_type = inner._parse_data_type()
+                output = inner._parse_output_mode()
+                parameters[name.text.casefold()] = data_type
+                if output or not inner._match(","):
+                    break
+            if not output:
+                inner._expect_kind(TokenKind.EOF, "Esperado fim dos parâmetros")
+        except TranspileError as error:
+            self._fail_at(f"Parâmetros do sp_executesql: {error.message}", position)
+        if output:
+            self._fail_at("Parâmetro OUTPUT em sp_executesql não é suportado", position)
+        return parameters
+
+    def _dynamic_sql_statement(
+        self, text: str, parameters: dict[str, ast.DataType], position: int
+    ) -> ast.Statement:
+        try:
+            # T-SQL does not require the final ";" that the statement parser expects.
+            inner = Parser(text + ";")
+        except TranspileError as error:
+            self._fail_at(f"SQL dinâmico: {error.message}", position)
+        for token in inner.tokens:
+            if token.kind is TokenKind.GLOBAL_VARIABLE:
+                self._fail_at("SQL dinâmico com variável @@ não é suportado", position)
+            if token.kind is TokenKind.PARAMETER and token.text.casefold() not in parameters:
+                # SQL Server fails: the text does not see the caller's variables.
+                self._fail_at(
+                    f"SQL dinâmico usa variável não declarada nos parâmetros: @{token.text}", position
+                )
+        inner._inside_procedure = self._inside_procedure
+        inner._variable_types = dict(parameters)
+        try:
+            while inner._match(";"):
+                pass
+            statement = inner._parse_statement()
+            while inner._match(";"):
+                pass
+            complete = inner._current().kind is TokenKind.EOF
+        except TranspileError as error:
+            self._fail_at(f"SQL dinâmico: {error.message}", position)
+        if not complete or not isinstance(statement, (ast.Insert, ast.Update, ast.Delete)):
+            self._fail_at(
+                "SQL dinâmico com sp_executesql só é suportado com um único INSERT, UPDATE ou DELETE",
+                position,
+            )
+        return statement
 
     def _parse_effects_reader(self, preceding: ast.Statement | None) -> ast.Expression:
         """Parse an expression that may read effects of the preceding statement."""
@@ -1546,6 +1677,39 @@ class Parser:
 
     def _fail_at(self, message: str, position: int) -> None:
         raise TranspileError(message, self.source, position)
+
+
+def _unescape(text: str) -> str:
+    """A string token's text, with each doubled apostrophe made single."""
+    return text.replace("''", "'")
+
+
+def _direct_assignment(statement: ast.Statement, name: str) -> ast.Expression | None:
+    """The value a SET or DECLARE initializer assigns to @name, if any."""
+    assignments = (
+        (statement,) if isinstance(statement, ast.Assignment)
+        else statement.initializers if isinstance(statement, ast.Declaration)
+        else ()
+    )
+    for assignment in reversed(assignments):
+        if assignment.target.name.casefold() == name:
+            return assignment.value
+    return None
+
+
+def _assigns(statement: ast.Statement, name: str) -> bool:
+    """Whether the statement itself (not a nested one) may change @name."""
+    if _direct_assignment(statement, name) is not None:
+        return True
+    targets: tuple[ast.Expression, ...] = ()
+    if isinstance(statement, (ast.SelectAssignment, ast.Fetch)):
+        targets = statement.targets
+    elif isinstance(statement, ast.Execute):
+        targets = tuple(argument.value for argument in statement.arguments if argument.output)
+    return any(
+        isinstance(target, ast.ParameterReference) and target.name.casefold() == name
+        for target in targets
+    )
 
 
 def parse(source: str) -> ast.Definition:

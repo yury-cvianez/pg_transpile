@@ -792,3 +792,72 @@ class ReviewRegressionTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class FixedTextExecuteSqlTests(unittest.TestCase):
+    """EXEC sp_executesql of a fixed text becomes the statement itself (ADR 0013)."""
+
+    def test_variable_assigned_with_literal_runs_as_static_statement(self):
+        source = procedure(
+            "DECLARE @SQL NVARCHAR(MAX); CREATE TABLE #t (a INT PRIMARY KEY); "
+            "SET @SQL = N'INSERT INTO #t SELECT a FROM dbo.T WHERE b = @b AND c = ''X'';'; "
+            "EXEC sp_executesql @SQL, N'@b INT', @b = @b; DROP TABLE #t;",
+            "@b INT",
+        )
+        converted = transpile_sql(source)
+
+        self.assertIn(
+            'INSERT INTO "t"\n    SELECT "a"\n    FROM "dbo"."T"\n    WHERE "b" = "p"."b" AND "c" = \'X\';',
+            converted,
+        )
+        self.assertNotIn("sp_executesql", converted)
+        self.assertIn("T", [dependency.name for dependency in read_source_object(source).dependencies])
+
+    def test_literal_text_without_parameters(self):
+        converted = transpile_sql(procedure("EXEC sp_executesql N'DELETE FROM dbo.T';"))
+
+        self.assertIn('DELETE FROM "dbo"."T";', converted)
+
+    def test_declare_initializer_is_fixed_text(self):
+        converted = transpile_sql(
+            procedure(
+                "DECLARE @SQL NVARCHAR(100) = N'UPDATE dbo.T SET a = @a'; "
+                "EXEC sp_executesql @SQL, N'@a INT', @a;",
+                "@a INT",
+            )
+        )
+
+        self.assertIn('UPDATE "dbo"."T" SET "a" = "p"."a";', converted)
+
+    def test_rejects_fixed_text_in_function(self):
+        # A Function cannot change data; SQL Server rejects sp_executesql there.
+        with self.assertRaisesRegex(TranspileError, "DML em Function"):
+            transpile_sql(
+                "CREATE FUNCTION dbo.f() RETURNS INT AS BEGIN "
+                "EXEC sp_executesql N'DELETE FROM dbo.T'; RETURN 1; END"
+            )
+
+    def test_rejects_text_that_is_not_fixed_or_parameters_that_do_not_match(self):
+        fixed = "SQL dinâmico com sp_executesql só é suportado com texto fixo"
+        cases = {
+            "EXEC sp_executesql @s;": fixed,
+            "DECLARE @SQL NVARCHAR(MAX); SET @SQL = N'DELETE FROM dbo.T WHERE a = ' + @s; "
+            "EXEC sp_executesql @SQL;": fixed,
+            "DECLARE @SQL NVARCHAR(MAX); SET @SQL = N'DELETE FROM dbo.T'; "
+            "IF @a = 1 SET @SQL = N'DELETE FROM dbo.U'; EXEC sp_executesql @SQL;": fixed,
+            "DECLARE @SQL NVARCHAR(MAX); SET @SQL = N'DELETE FROM dbo.T'; "
+            "IF @a = 1 BEGIN EXEC sp_executesql @SQL; END": fixed,
+            "DECLARE @SQL NVARCHAR(10); SET @SQL = N'DELETE FROM dbo.T'; EXEC sp_executesql @SQL;": "cabe",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @x', N'@x INT', @x = @a;": "mesmo nome",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @a', N'@a BIGINT', @a = @a;": "mesmo tipo",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @a', N'@a INT';": "recebe valor",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @a', N'@a INT OUTPUT', @a = @a OUTPUT;": "OUTPUT",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @a';": "não declarada",
+            "EXEC sp_executesql N'DELETE FROM dbo.T WHERE a = @@ROWCOUNT';": "@@",
+            "EXEC sp_executesql N'CREATE TABLE #x (a INT)';": "um único INSERT, UPDATE ou DELETE",
+            "EXEC sp_executesql N'DELETE FROM dbo.T; DELETE FROM dbo.U';": "um único INSERT, UPDATE ou DELETE",
+            "EXEC sp_executesql N'DELETE FROM';": "SQL dinâmico: ",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body, "@a INT, @s NVARCHAR(100)"))
