@@ -387,6 +387,7 @@ class ColumnDefinition:
     name: Identifier
     data_type: DataType
     nullable: bool = True
+    primary_key: bool = False
 
 
 @dataclass(frozen=True)

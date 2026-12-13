@@ -283,13 +283,30 @@ class Parser:
             while True:
                 column = self._parse_identifier()
                 data_type = self._parse_data_type()
-                nullable = True
-                if self._match("NOT"):
-                    self._expect("NULL")
-                    nullable = False
-                else:
-                    self._match("NULL")
-                columns.append(ast.ColumnDefinition(column, data_type, nullable))
+                nullable = None
+                primary_key = False
+                while True:
+                    constraint = self._current()
+                    if self._match("NOT"):
+                        self._expect("NULL")
+                        nullable = False
+                    elif self._match("NULL"):
+                        nullable = True
+                    elif self._match("PRIMARY"):
+                        self._expect("KEY")
+                        # Physical order only; no ORDER BY means no order in either database.
+                        if not self._match("CLUSTERED"):
+                            self._match("NONCLUSTERED")
+                        if any(previous.primary_key for previous in columns):
+                            self._fail("Tabela temporária só pode ter uma PRIMARY KEY", constraint)
+                        primary_key = True
+                    else:
+                        break
+                    if primary_key and nullable:
+                        self._fail("PRIMARY KEY não aceita NULL", constraint)
+                columns.append(
+                    ast.ColumnDefinition(column, data_type, nullable is not False, primary_key)
+                )
                 if self._match(")"):
                     break
                 self._expect(",")

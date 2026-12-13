@@ -703,6 +703,28 @@ class ReviewRegressionTests(unittest.TestCase):
         self.assertIn('"p"."n" := "__locals"."__assignment_row"."__value_1";', converted)
         self.assertNotIn("REFCURSOR", converted)
 
+    def test_temp_table_column_primary_key(self):
+        converted = transpile_sql(
+            procedure(
+                "CREATE TABLE #t (Id INT PRIMARY KEY, b INT NOT NULL); DROP TABLE #t;"
+                "CREATE TABLE #u (Id INT NOT NULL PRIMARY KEY CLUSTERED, c INT NULL); DROP TABLE #u;"
+            )
+        )
+
+        self.assertIn('CREATE TEMP TABLE "t" ("Id" INTEGER PRIMARY KEY, "b" INTEGER NOT NULL);', converted)
+        self.assertIn('CREATE TEMP TABLE "u" ("Id" INTEGER PRIMARY KEY, "c" INTEGER);', converted)
+
+    def test_rejects_invalid_temp_table_primary_key(self):
+        cases = {
+            # SQL Server rejects both too; PostgreSQL would fail only when the routine runs.
+            "CREATE TABLE #t (a INT PRIMARY KEY, b INT PRIMARY KEY);": "uma PRIMARY KEY",
+            "CREATE TABLE #t (a INT NULL PRIMARY KEY);": "PRIMARY KEY não aceita NULL",
+            "CREATE TABLE #t (a INT PRIMARY KEY NULL);": "PRIMARY KEY não aceita NULL",
+        }
+        for body, message in cases.items():
+            with self.subTest(body=body), self.assertRaisesRegex(TranspileError, message):
+                transpile_sql(procedure(body))
+
     def test_assignment_select_after_with(self):
         source = procedure(
             ";WITH F AS (SELECT a FROM dbo.T) SELECT @n = COUNT(*) FROM F;", "@n INT OUTPUT"

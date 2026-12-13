@@ -609,7 +609,9 @@ def _statement(
         for column in statement.columns:
             rendered = _identifier(column.name, source=source)
             rendered += " " + _data_type(column.data_type, source)
-            if not column.nullable:
+            if column.primary_key:
+                rendered += " PRIMARY KEY"  # implies NOT NULL, as in SQL Server
+            elif not column.nullable:
                 rendered += " NOT NULL"
             columns.append(rendered)
         on_commit = " ON COMMIT DROP" if defer_temp_cleanup else ""
