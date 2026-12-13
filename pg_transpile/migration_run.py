@@ -231,22 +231,17 @@ def _convert_object(
             raise MigrationError(f"A definição de '{name}' não é uma {kind.value} T-SQL.")
         target_kind = source_object.target_kind
         if kind is ObjectKind.PROCEDURE:
-            argument_types = source_object.target_argument_types
-            if _object_exists(target, target_kind, name, argument_types):
-                return ObjectMigrationResult(
-                    name, MigrationStatus.SKIPPED, target_kind=target_kind
-                )
             # Function and Procedure share pg_proc: one of the other kind with
-            # the same argument types (an earlier conversion) blocks CREATE.
+            # the same argument types (an earlier conversion) also holds the
+            # signature, and is reported with its own kind.
             other_kind = (
                 ObjectKind.FUNCTION if target_kind is ObjectKind.PROCEDURE else ObjectKind.PROCEDURE
             )
-            if _object_exists(target, other_kind, name, argument_types):
-                raise MigrationError(
-                    f"Já existe uma {other_kind.value} com os mesmos tipos de argumento "
-                    f"no destino. Objetos existentes não são substituídos: remova-a "
-                    f"para criar a {target_kind.value}."
-                )
+            for existing_kind in (target_kind, other_kind):
+                if _object_exists(target, existing_kind, name, source_object.target_argument_types):
+                    return ObjectMigrationResult(
+                        name, MigrationStatus.SKIPPED, target_kind=existing_kind
+                    )
         other_databases = [
             dependency
             for dependency in source_object.dependencies

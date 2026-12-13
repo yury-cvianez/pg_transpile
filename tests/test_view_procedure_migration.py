@@ -275,7 +275,7 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         )
         self.assertFalse(any('"result_proc"' in sql for sql in target.created_procedures))
 
-    def test_fails_when_routine_of_other_kind_holds_the_signature(self):
+    def test_skips_when_routine_of_other_kind_holds_the_signature(self):
         # Function and Procedure share pg_proc: a Procedure left by an earlier
         # conversion blocks CREATE FUNCTION with the same argument types.
         source = ResultMemorySource()
@@ -290,10 +290,11 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         ).execute()
 
         outcomes = {item.name: item for item in result.procedure_migrations}
-        self.assertIs(outcomes["result_proc"].status, MigrationStatus.FAILED)
-        self.assertIn("Já existe uma Procedure", outcomes["result_proc"].error)
-        self.assertIs(outcomes["no_result_proc"].status, MigrationStatus.FAILED)
-        self.assertIn("Já existe uma Function", outcomes["no_result_proc"].error)
+        # The existing routine is reported with its own kind.
+        self.assertIs(outcomes["result_proc"].status, MigrationStatus.SKIPPED)
+        self.assertIs(outcomes["result_proc"].target_kind, ObjectKind.PROCEDURE)
+        self.assertIs(outcomes["no_result_proc"].status, MigrationStatus.SKIPPED)
+        self.assertIs(outcomes["no_result_proc"].target_kind, ObjectKind.FUNCTION)
         self.assertEqual(target.created_functions, [])
         self.assertEqual(target.created_procedures, [])
 
