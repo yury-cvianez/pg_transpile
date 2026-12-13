@@ -275,6 +275,28 @@ class ViewProcedureMigrationTests(unittest.TestCase):
         )
         self.assertFalse(any('"result_proc"' in sql for sql in target.created_procedures))
 
+    def test_fails_when_routine_of_other_kind_holds_the_signature(self):
+        # Function and Procedure share pg_proc: a Procedure left by an earlier
+        # conversion blocks CREATE FUNCTION with the same argument types.
+        source = ResultMemorySource()
+        target = MemoryTarget()
+        target.procedure_exists = lambda name, types: (name, types) == ("result_proc", ("INTEGER",))
+        target.function_exists = lambda name, types=None: (name, types) == ("no_result_proc", ())
+
+        result = MigrationRun(
+            self.credentials_path,
+            MemoryConnector(source, target),
+            SelectProcedures(),
+        ).execute()
+
+        outcomes = {item.name: item for item in result.procedure_migrations}
+        self.assertIs(outcomes["result_proc"].status, MigrationStatus.FAILED)
+        self.assertIn("Já existe uma Procedure", outcomes["result_proc"].error)
+        self.assertIs(outcomes["no_result_proc"].status, MigrationStatus.FAILED)
+        self.assertIn("Já existe uma Function", outcomes["no_result_proc"].error)
+        self.assertEqual(target.created_functions, [])
+        self.assertEqual(target.created_procedures, [])
+
     def test_rejects_definition_of_another_object_kind(self):
         source = MemorySource()
         source.definitions[ObjectKind.VIEW]["good_view"] = (
