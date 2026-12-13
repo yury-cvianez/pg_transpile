@@ -200,7 +200,7 @@ Read this before migrating. A created object means the definition was converted 
 - **No execution or result comparison.** The tool does not run the created routines. Test them against the same data in both databases before switching an application over.
 - **Only an explicit T-SQL subset converts.** Anything else fails with its position, for example `TOP … PERCENT` (other than `TOP 100 PERCENT`), `OFFSET`/`FETCH`, `MERGE`, `RAISERROR`, `ERROR_NUMBER()`, `COLLATE`, `NOLOCK` and `ROWS`/`RANGE` window frames. A built-in function the tool does not know (such as `NEWID()`) is taken as a user Function and the object fails with that function as a missing reference.
 
-### Callers must change: EXEC no longer works the same way
+### Callers must change: calls to Procedures, Views and Functions
 
 - **A Procedure that returns rows becomes a Function** (docs/adr/0005). Code that ran `EXEC dbo.usp_Report @a, @b` now has to read it as a Function:
   - one result set and no `OUTPUT`: `SELECT * FROM "dbo"."usp_Report"(a, b)`;
@@ -209,6 +209,85 @@ Read this before migrating. A created object means the definition was converted 
 - **Inside migrated code**, `EXEC` becomes `CALL`. If the called Procedure became a Function, the caller fails with it as a missing reference: that call has to be rewritten by hand.
 - **Names keep their case and are quoted.** PostgreSQL folds unquoted names to lowercase, so callers must write `"dbo"."usp_Report"` and `"ColumnName"` exactly, with quotes.
 - **Arguments are matched by type.** `BIT` and `TINYINT` parameters become `SMALLINT`, and PostgreSQL does not find the routine for a plain integer: write `0::smallint` (drivers must bind those parameters as `SMALLINT`). Parameters with defaults can be omitted only at the end of the call.
+
+#### Examples: the same call before and after
+
+The examples assume the credentials of [Usage](#usage): source schema `dbo`, target schema `public`. A reference to the source schema becomes a reference to the target schema.
+
+**Procedure that returns rows → Function** (docs/adr/0005)
+
+```sql
+-- SQL Server
+EXEC dbo.usp_RelatorioVendas '2025-01-01', '2025-01-31';
+
+-- PostgreSQL
+SELECT * FROM "public"."usp_RelatorioVendas"('2025-01-01', '2025-01-31');
+```
+
+**Procedure with `OUTPUT` parameters and a result set → Function with a cursor**
+
+```sql
+-- SQL Server
+DECLARE @total INT;
+EXEC dbo.usp_ProcessarFechamento '2025-01-01', '2025-01-31', @total OUTPUT;
+
+-- PostgreSQL: output values and cursor name in one row, then the rows, in the same transaction
+BEGIN;
+SELECT * FROM "public"."usp_ProcessarFechamento"('2025-01-01', '2025-01-31', NULL);
+FETCH ALL FROM "resultado";
+CLOSE "resultado";
+COMMIT;
+```
+
+**Procedure without rows → Procedure called with `CALL`**
+
+```sql
+-- SQL Server
+DECLARE @linhas INT;
+EXEC dbo.usp_CancelarPedido @Id = 10, @Motivo = 'duplicado', @Linhas = @linhas OUTPUT;
+
+-- PostgreSQL: NULL in the OUTPUT position; the value comes back as the row CALL returns
+CALL "public"."usp_CancelarPedido"(10, 'duplicado', NULL);
+-- named arguments use => and the parameter name exactly, with quotes
+CALL "public"."usp_CancelarPedido"("Id" => 10, "Motivo" => 'duplicado', "Linhas" => NULL);
+-- inside PL/pgSQL, a variable in the OUTPUT position receives the value
+CALL "public"."usp_CancelarPedido"(10, 'duplicado', linhas);
+```
+
+**Scalar Function**
+
+```sql
+-- SQL Server (@tipo TINYINT)
+SELECT dbo.fn_Desconto(Valor, 1) FROM dbo.Pedido;
+
+-- PostgreSQL: TINYINT and BIT parameters are SMALLINT, so the literal needs a cast
+SELECT "public"."fn_Desconto"("Valor", 1::smallint) FROM "public"."Pedido";
+```
+
+**Table Function**
+
+```sql
+-- SQL Server
+SELECT * FROM dbo.fn_PedidosDoCliente(5);
+
+-- PostgreSQL
+SELECT * FROM "public"."fn_PedidosDoCliente"(5);
+```
+
+**View**
+
+```sql
+-- SQL Server: case-insensitive names and, usually, text
+SELECT TOP 10 id, status FROM dbo.vw_PedidosAbertos WHERE status = 'aberto' ORDER BY id;
+
+-- PostgreSQL: names exactly as created, with quotes; text comparison is case-sensitive
+SELECT "Id", "Status" FROM "public"."vw_PedidosAbertos"
+WHERE lower("Status") = 'aberto'
+ORDER BY "Id"
+LIMIT 10;
+```
+
+Queries written by the application are not converted by this tool. Besides the calls above, T-SQL in them has to be rewritten by hand: `TOP` → `LIMIT`, `GETDATE()` → `now()`, `+` between texts → `||`, `ISNULL` → `COALESCE`, `[name]` → `"name"`.
 
 ### Transactions and errors
 
